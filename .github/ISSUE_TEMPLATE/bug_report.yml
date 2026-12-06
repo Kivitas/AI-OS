@@ -1,0 +1,47 @@
+name: "Bug report"
+description: "File a bug report to help us improve AIOS v5.0"
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which AIOS subsystem is affected?
+      options:
+        - Box & Isolation
+        - Brain & Obsidian
+        - Harnesses & MCP
+        - Web UI & PWA
+        - Wallet & Governance
+        - RBAC & Observability
+        - Backup & CLI
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Bug Description
+      description: A clear and concise description of what the bug is.
+      placeholder: Tell us what you were trying to do and what happened.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Steps to reproduce the behavior.
+      placeholder: |
+        1. Run `aios ...`
+        2. See error ...
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Python version, OS, container runtime, and AIOS version (`aios --version`).
+      placeholder: Python 3.12, Ubuntu 24.04, Podman/Docker, AIOS 5.0.0
+    validations:
+      required: false

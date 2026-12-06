@@ -1,0 +1,48 @@
+# Copyright (c) 2026 kivitas
+# SPDX-License-Identifier: MIT
+
+from aios.desktop.manager import (
+    DESKTOP_SCHEMA_SQL,
+    DesktopBoxIdArgs,
+    DesktopClickArgs,
+    DesktopKeyArgs,
+    DesktopScreenshotArgs,
+    DesktopScrollArgs,
+    DesktopStartArgs,
+    DesktopTypeArgs,
+    KEY_COMBO_RE,
+    LOOPBACK_HOST,
+    MAX_HEIGHT,
+    MAX_SCROLL_DELTA,
+    MAX_TYPE_TEXT_LEN,
+    MAX_WIDTH,
+    MIN_HEIGHT,
+    MIN_WIDTH,
+    VALID_MOUSE_BUTTONS,
+    VirtualDesktopManager,
+    ensure_desktop_schema,
+    register_desktop_commands,
+)
+
+__all__ = [
+    "DESKTOP_SCHEMA_SQL",
+    "DesktopBoxIdArgs",
+    "DesktopClickArgs",
+    "DesktopKeyArgs",
+    "DesktopScreenshotArgs",
+    "DesktopScrollArgs",
+    "DesktopStartArgs",
+    "DesktopTypeArgs",
+    "KEY_COMBO_RE",
+    "LOOPBACK_HOST",
+    "MAX_HEIGHT",
+    "MAX_SCROLL_DELTA",
+    "MAX_TYPE_TEXT_LEN",
+    "MAX_WIDTH",
+    "MIN_HEIGHT",
+    "MIN_WIDTH",
+    "VALID_MOUSE_BUTTONS",
+    "VirtualDesktopManager",
+    "ensure_desktop_schema",
+    "register_desktop_commands",
+]

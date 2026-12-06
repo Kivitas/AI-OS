@@ -1,0 +1,37 @@
+name: "Feature request"
+description: "Suggest an idea or enhancement for AIOS v5.0"
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which AIOS subsystem does this request apply to?
+      options:
+        - Box & Isolation
+        - Brain & Obsidian
+        - Harnesses & MCP
+        - Web UI & PWA
+        - Wallet & Governance
+        - RBAC & Observability
+        - Backup & CLI
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Feature Description
+      description: A clear and concise description of what you want to happen.
+      placeholder: Describe the new command, capability, or improvement.
+    validations:
+      required: true
+  - type: textarea
+    id: rationale
+    attributes:
+      label: Rationale & Use Case
+      description: Why would this feature be useful for AIOS users or autonomous agents?
+      placeholder: This would enable agents to ...
+    validations:
+      required: true

@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+import sys
+import os
+
+# Insert /home/antigravity/aios (or parent of aios package) at sys.path[0]
+aios_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if aios_dir not in sys.path:
+    sys.path.insert(0, aios_dir)
+
+from aios.cli.main import main
+
+if __name__ == "__main__":
+    main()

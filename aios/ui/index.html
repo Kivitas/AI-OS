@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#0b0d10">
+  <title>AIOS v5.0.0 — Control Plane</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="stylesheet" href="/ui/styles.css">
+</head>
+<body>
+  <header class="topbar" role="banner">
+    <div class="topbar-left">
+      <button id="mobile-nav-btn" class="btn btn-ghost btn-sm mobile-only" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="nav-rail">
+        ☰
+      </button>
+      <div class="brand">
+        <span class="brand-logo" aria-hidden="true">▲</span>
+        <span class="brand-name">AIOS</span>
+        <span id="aios-version" class="badge badge-neutral mono">v5.0.0</span>
+      </div>
+      <div class="divider-vertical hide-mobile"></div>
+      <div id="daemon-pill" class="pill mono hide-mobile">
+        <span class="pill-dot"></span>
+        <span class="pill-text">DAEMON: offline</span>
+      </div>
+      <div id="vault-pill" class="pill mono hide-mobile">
+        <span class="pill-icon">🔒</span>
+        <span class="pill-text">VAULT: locked</span>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <button id="palette-btn" class="btn btn-ghost btn-sm mono" title="Command Palette (Ctrl+K / Cmd+K)" aria-label="Open Command Palette">
+        <span>⌘K</span>
+      </button>
+      <button id="theme-toggle-btn" class="btn btn-ghost btn-sm" title="Switch to light theme" aria-label="Toggle light or dark theme">
+        ☀️
+      </button>
+      <div class="select-wrapper hide-mobile">
+        <label for="agent-select" class="sr-only">Active Agent</label>
+        <select id="agent-select" class="select select-sm mono" aria-label="Active Agent">
+          <option value="">-- No Active Agent --</option>
+        </select>
+      </div>
+      <button id="toggle-terminal-btn" class="btn btn-ghost btn-sm mono hide-mobile" aria-label="Toggle daemon terminal drawer">
+        <span class="btn-icon">&gt;_</span> Terminal
+      </button>
+      <button id="refresh-btn" class="btn btn-ghost btn-sm" title="Refresh state" aria-label="Refresh daemon state">
+        ↻
+      </button>
+      <button id="logout-btn" class="btn btn-danger btn-sm" aria-label="Sign out">
+        Sign Out
+      </button>
+    </div>
+  </header>
+
+  <div class="shell">
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden" aria-hidden="true"></div>
+    <nav class="sidebar" id="nav-rail" aria-label="Primary Navigation">
+      <div class="nav-section-title">Workspace</div>
+      <a href="#home" class="nav-item active" data-view="home">
+        <span class="nav-icon" aria-hidden="true">💬</span>
+        <span class="nav-label">Home</span>
+      </a>
+      <a href="#brain" class="nav-item" data-view="brain">
+        <span class="nav-icon" aria-hidden="true">🧠</span>
+        <span class="nav-label">Brain</span>
+      </a>
+      <a href="#box" class="nav-item" data-view="box">
+        <span class="nav-icon" aria-hidden="true">📦</span>
+        <span class="nav-label">Box</span>
+      </a>
+      <a href="#tasks" class="nav-item" data-view="tasks">
+        <span class="nav-icon" aria-hidden="true">📋</span>
+        <span class="nav-label">Tasks</span>
+      </a>
+
+      <div class="nav-section-title">Agents &amp; Governance</div>
+      <a href="#agents" class="nav-item" data-view="agents">
+        <span class="nav-icon" aria-hidden="true">🤖</span>
+        <span class="nav-label">Agents &amp; Harnesses</span>
+      </a>
+      <a href="#harnesses" class="nav-item" data-view="harnesses">
+        <span class="nav-icon" aria-hidden="true">🔌</span>
+        <span class="nav-label">Harnesses &amp; Tools</span>
+      </a>
+      <a href="#providers" class="nav-item" data-view="providers">
+        <span class="nav-icon" aria-hidden="true">⚡</span>
+        <span class="nav-label">Providers</span>
+      </a>
+      <a href="#approvals" class="nav-item" data-view="approvals">
+        <span class="nav-icon" aria-hidden="true">🛡️</span>
+        <span class="nav-label">Approvals</span>
+        <span id="approvals-badge" class="nav-badge hidden mono" aria-label="Pending approvals count">0</span>
+      </a>
+      <a href="#wallet" class="nav-item" data-view="wallet">
+        <span class="nav-icon" aria-hidden="true">💳</span>
+        <span class="nav-label">Wallet</span>
+      </a>
+
+      <div class="nav-section-title">Runtime &amp; Telemetry</div>
+      <a href="#missions" class="nav-item" data-view="missions">
+        <span class="nav-icon" aria-hidden="true">🚀</span>
+        <span class="nav-label">Missions</span>
+      </a>
+      <a href="#browser" class="nav-item" data-view="browser">
+        <span class="nav-icon" aria-hidden="true">🌐</span>
+        <span class="nav-label">Browser</span>
+      </a>
+      <a href="#traces" class="nav-item" data-view="traces">
+        <span class="nav-icon" aria-hidden="true">📈</span>
+        <span class="nav-label">Activity &amp; Traces</span>
+      </a>
+      <a href="#costs" class="nav-item" data-view="costs">
+        <span class="nav-icon" aria-hidden="true">💰</span>
+        <span class="nav-label">Costs</span>
+      </a>
+      <a href="#overview" class="nav-item" data-view="overview">
+        <span class="nav-icon" aria-hidden="true">📊</span>
+        <span class="nav-label">System Overview</span>
+      </a>
+      <a href="#memory" class="nav-item" data-view="memory">
+        <span class="nav-icon" aria-hidden="true">🗂️</span>
+        <span class="nav-label">Memory &amp; Jobs</span>
+      </a>
+      <a href="#settings" class="nav-item" data-view="settings">
+        <span class="nav-icon" aria-hidden="true">⚙️</span>
+        <span class="nav-label">Settings</span>
+      </a>
+    </nav>
+
+    <main id="view-root" class="main-pane" role="main" tabindex="-1">
+      <!-- Dynamic view content injected here -->
+    </main>
+  </div>
+
+  <section id="terminal-drawer" class="terminal-drawer hidden" aria-label="Daemon Console Drawer">
+    <div class="terminal-header">
+      <div class="terminal-title mono">AIOS Daemon Console &amp; Terminal Stream</div>
+      <div class="terminal-actions">
+        <button id="terminal-clear-btn" class="btn btn-ghost btn-xs">Clear</button>
+        <button id="terminal-close-btn" class="btn btn-ghost btn-xs" aria-label="Close terminal drawer">✕</button>
+      </div>
+    </div>
+    <div id="terminal-output" class="terminal-output mono">
+      <div class="terminal-line text-muted">[system] Terminal drawer initialized. Waiting for stream...</div>
+    </div>
+    <div class="terminal-input-bar">
+      <span class="terminal-prompt mono">$</span>
+      <input type="text" id="terminal-input" class="terminal-input mono" placeholder="Enter CLI command or inspect daemon state..." aria-label="Terminal command input">
+    </div>
+  </section>
+
+  <div id="modal-root" class="modal-root hidden" role="dialog" aria-modal="true" aria-label="Dialog"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+  <script type="module" src="/ui/app.js"></script>
+</body>
+</html>

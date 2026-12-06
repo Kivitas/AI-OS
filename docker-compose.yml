@@ -1,0 +1,29 @@
+version: "3.8"
+
+services:
+  aios:
+    build: .
+    container_name: aios-daemon
+    ports:
+      - "8420:8420"
+    volumes:
+      - aios_data:/data/.aios
+    environment:
+      - AIOS_HOME=/data/.aios
+    restart: unless-stopped
+    command: ["daemon", "start", "--host", "0.0.0.0", "--port", "8420"]
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: aios-ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    restart: unless-stopped
+    profiles:
+      - local
+
+volumes:
+  aios_data:
+  ollama_data:

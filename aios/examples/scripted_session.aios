@@ -1,0 +1,18 @@
+# AIOS Scripted Batch Session Example
+# Run with: aios shell --script aios/examples/scripted_session.aios
+
+# 1. Inspect OS status and registered agents
+status
+agent list
+
+# 2. Store and retrieve namespaced memory
+memory set demo session_state "active"
+memory get demo session_state
+
+# 3. Publish and inspect EventBus messages
+bus publish demo.lifecycle --payload '{"event": "session_initialized", "status": "ok"}'
+bus history --topic "demo.*"
+
+# 4. List loaded plugins and run the built-in echo plugin
+plugin list
+plugin run echo.run --args '{"message": "AIOS ready", "uppercase": true}'

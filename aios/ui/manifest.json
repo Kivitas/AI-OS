@@ -1,0 +1,25 @@
+{
+  "name": "AIOS Control Plane",
+  "short_name": "AIOS",
+  "description": "AIOS v5.0 Agent Operating System — Chat, Brain Knowledge Graph, Box Workbench & Governance",
+  "start_url": "/ui/#home",
+  "scope": "/ui/",
+  "display": "standalone",
+  "background_color": "#0b0d10",
+  "theme_color": "#0b0d10",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'%3E%3Crect width='192' height='192' rx='36' fill='%230b0d10'/%3E%3Cpath d='M96 34L154 148H38L96 34Z' fill='%233b82f6'/%3E%3C/svg%3E",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='96' fill='%230b0d10'/%3E%3Cpath d='M256 88L416 398H96L256 88Z' fill='%233b82f6'/%3E%3C/svg%3E",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+# Copyright (c) 2026 kivitas
+# SPDX-License-Identifier: MIT
+
+FROM debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    build-essential \
+    python3 \
+    python3-pip \
+    python3-venv \
+    nodejs \
+    npm \
+    ripgrep \
+    jq \
+    tmux \
+    curl \
+    ca-certificates \
+    procps \
+    less \
+    unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create non-root agent user and persistent /work workspace.
+RUN useradd -m -s /bin/bash agent \
+    && mkdir -p /work \
+    && chown -R agent:agent /work
+
+# Install standalone stdlib-only in-box aios-agent CLI shim.
+COPY agent_shim.py /usr/local/bin/aios-agent
+RUN chmod 0755 /usr/local/bin/aios-agent
+
+USER agent
+WORKDIR /work
+ENV HOME=/home/agent
+ENV LANG=C.UTF-8
+
+CMD ["sleep", "infinity"]

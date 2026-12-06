@@ -1,0 +1,32 @@
+# Copyright (c) 2026 kivitas
+# SPDX-License-Identifier: MIT
+name: AIOS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install -e . click pydantic cryptography fastapi uvicorn playwright
+          python3 -m playwright install chromium
+      - name: Static syntax, import & type checks
+        run: python3 scripts/typecheck.py
+      - name: Run parallel test suite
+        run: python3 scripts/run_tests_parallel.py --workers 4
+      - name: Verify no orphan daemons
+        run: |
+          if pgrep -af "aios\.daemon\.server"; then
+            echo "Orphan AIOS daemon detected"
+            exit 1
+          fi

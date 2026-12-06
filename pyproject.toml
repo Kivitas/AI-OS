@@ -1,0 +1,48 @@
+[project]
+name = "aios"
+dynamic = ["version"]
+description = "AIOS — Agentic Operating System control plane, daemon, and CLI"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "kivitas" }]
+keywords = ["aios", "agentic-os", "ai-agents", "sandbox", "mcp"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.12",
+    "Operating System :: OS Independent",
+]
+dependencies = [
+    "click>=8.1.0",
+    "pydantic>=2.0.0",
+    "cryptography>=41.0.0",
+    "fastapi>=0.100.0",
+    "uvicorn>=0.23.0",
+    "playwright>=1.40.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff",
+    "mypy",
+]
+
+[project.scripts]
+aios = "aios.cli.main:main"
+aios-daemon = "aios.daemon.server:main"
+
+[build-system]
+requires = ["setuptools>=61.0.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.dynamic]
+version = { attr = "aios.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["aios*"]
+
+[tool.setuptools.package-data]
+"aios.store" = ["*.sql"]
+"aios.ui" = ["*", "*/*", "*/*/*"]
+
