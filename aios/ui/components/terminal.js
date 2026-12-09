@@ -20,10 +20,22 @@ async function fetchToolsRaw(ctx) {
       const res = await ctx.api.getTools('raw');
       return Array.isArray(res) ? res : (res?.tools || []);
     }
+    if (ctx && typeof ctx.apiGet === 'function') {
+      const data = await ctx.apiGet('/v1/tools?format=raw');
+      return Array.isArray(data) ? data : (data?.tools || []);
+    }
     const resp = await fetch('/v1/tools?format=raw', {
       method: 'GET',
       credentials: 'same-origin',
     });
+    if (resp.status === 401) {
+      try {
+        await ctx?.refreshBootstrap?.();
+      } catch {
+        // ignore
+      }
+      return [];
+    }
     if (!resp.ok) return [];
     const data = await resp.json();
     return Array.isArray(data) ? data : (data?.tools || []);
@@ -42,16 +54,28 @@ async function execShellLine(ctx, line, vars, asJson) {
   if (ctx && ctx.api && typeof ctx.api.shellExec === 'function') {
     return await ctx.api.shellExec(line, vars, asJson);
   }
+  const payload = {
+    line,
+    vars: vars || {},
+    as_json: Boolean(asJson),
+  };
+  if (ctx && typeof ctx.apiPost === 'function') {
+    return await ctx.apiPost('/v1/shell/exec', payload);
+  }
   const resp = await fetch('/v1/shell/exec', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      line,
-      vars: vars || {},
-      as_json: Boolean(asJson),
-    }),
+    body: JSON.stringify(payload),
   });
+  if (resp.status === 401) {
+    try {
+      await ctx?.refreshBootstrap?.();
+    } catch {
+      // ignore
+    }
+    throw new Error('Authentication required (HTTP 401)');
+  }
   if (!resp.ok) {
     const text = await resp.text().catch(() => resp.statusText);
     throw new Error(`HTTP ${resp.status}: ${text}`);

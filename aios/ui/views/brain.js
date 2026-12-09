@@ -1,13 +1,18 @@
 /**
- * AIOS v4.0 — Brain Knowledge Graph & Markdown Note Editor (#brain)
+ * Copyright (c) 2026 kivitas
+ * SPDX-License-Identifier: MIT
+ *
+ * AIOS v5.0 — Brain Knowledge Graph, Split Markdown Editor & Librarian Activity (#brain)
  * Backed by real daemon endpoints:
  *   - GET /v1/brain/recent, GET /v1/brain/search, GET /v1/brain/obsidian
+ *   - GET /v1/brain/librarian/activity, POST /v1/brain/librarian/undo
  *   - RPC brain.query, brain.neighbors, brain.read, brain.write, brain.pin, brain.backlinks
- *   - RPC brain.obsidian.connect, brain.obsidian.sync
+ *   - RPC brain.obsidian.connect, brain.obsidian.sync, brain.librarian.activity, brain.librarian.undo
  */
 
-import { esc, fmtTime } from '../lib/format.js';
+import { esc, fmtTime, shortHash } from '../lib/format.js';
 import { badge, emptyState, openModal, closeModal, showToast } from '../lib/components.js';
+import { renderChatMarkdown } from '../lib/markdown.js';
 
 const KIND_COLORS = {
   note: '#3b82f6',
@@ -26,66 +31,17 @@ function colorForKind(kind) {
 }
 
 /**
- * Safely renders basic markdown with escaped HTML and clickable [[wikilinks]].
+ * Safely renders markdown with escaped HTML and clickable [[wikilinks]].
  */
 function renderSafeMarkdown(md) {
-  const escaped = esc(String(md || '').replace(/\u0000/g, ''));
-  const lines = escaped.split('\n');
-  const out = [];
-  let inCode = false;
-
-  for (const line of lines) {
-    if (line.startsWith('```')) {
-      if (!inCode) {
-        inCode = true;
-        out.push('<pre class="md-code mono">');
-      } else {
-        inCode = false;
-        out.push('</pre>');
-      }
-      continue;
-    }
-    if (inCode) {
-      out.push(`${line}\n`);
-      continue;
-    }
-
-    const wikiLinks = [];
-    let html = line.replace(/\[\[([^\]]+)\]\]/g, (_, target) => {
-      const idx = wikiLinks.length;
-      wikiLinks.push(
-        `<a href="#" class="md-wikilink mono" data-wikilink="${target}">[[${target}]]</a>`
-      );
-      return `\u0000WIKILINK_${idx}\u0000`;
-    });
-
-    html = html
-      .replace(/`([^`]+)`/g, '<code class="mono">$1</code>')
-      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-      .replace(/\*([^*]+)\*/g, '<em>$1</em>')
-      .replace(/\u0000WIKILINK_(\d+)\u0000/g, (_, idx) => wikiLinks[Number(idx)] || '');
-
-    if (html.startsWith('### ')) {
-      out.push(`<h4>${html.slice(4)}</h4>`);
-    } else if (html.startsWith('## ')) {
-      out.push(`<h3>${html.slice(3)}</h3>`);
-    } else if (html.startsWith('# ')) {
-      out.push(`<h2>${html.slice(2)}</h2>`);
-    } else if (html.startsWith('- ') || html.startsWith('* ')) {
-      out.push(`<div class="md-li">• ${html.slice(2)}</div>`);
-    } else if (html.trim() === '') {
-      out.push('<div style="height:6px;"></div>');
-    } else {
-      out.push(`<p>${html}</p>`);
-    }
-  }
-  if (inCode) out.push('</pre>');
-  return out.join('\n');
+  return renderChatMarkdown(md, { codeActions: false });
 }
 
 export async function renderView(container, ctx) {
   let destroyed = false;
   let rafId = null;
+  let wikiDebounce = null;
+  let wikiSearchSeq = 0;
 
   const state = {
     nodes: [], // { node_id, title, space, kind, pinned, tags, x, y, vx, vy }
@@ -93,15 +49,21 @@ export async function renderView(container, ctx) {
     spaces: ['global'],
     spaceFilter: 'all',
     kindFilter: 'all',
+    hopFilter: 'all', // 'all' | '1hop' | '2hop'
+    tagFilter: '',
     searchQuery: '',
     searchResults: null,
     selectedNodeId: null,
     activeNote: null, // full brain.read payload
     backlinks: [],
-    previewMode: false,
+    editorMode: 'edit', // 'edit' | 'split' | 'preview'
     saving: false,
     obsidian: null,
     syncingObsidian: false,
+    librarianActivity: [],
+    librarianUndoneCount: 0,
+    librarianError: null,
+    librarianBusyId: null,
     // Draft fields for editor
     draft: {
       title: '',
@@ -111,9 +73,81 @@ export async function renderView(container, ctx) {
       body: '',
       pinned: false,
     },
+    // Wikilink [[ autocomplete state
+    wikilink: {
+      open: false,
+      startIdx: -1,
+      endIdx: -1,
+      query: '',
+      items: [],
+      activeIdx: 0,
+    },
     // Graph viewport
     cam: { x: 0, y: 0, scale: 1 },
   };
+
+  function upsertNode(raw, idxHint = 0) {
+    if (!raw || !raw.node_id) return;
+    const nid = String(raw.node_id);
+    const sp = String(raw.space || 'global');
+    if (!state.spaces.includes(sp)) {
+      state.spaces = Array.from(new Set([...state.spaces, sp])).sort();
+    }
+    const existing = state.nodes.find((n) => n.node_id === nid);
+    if (existing) {
+      if (raw.title) existing.title = raw.title;
+      if (raw.kind) existing.kind = raw.kind;
+      if (raw.pinned !== undefined) existing.pinned = Boolean(raw.pinned);
+      if (Array.isArray(raw.tags)) existing.tags = raw.tags;
+      return existing;
+    }
+    const angle = ((state.nodes.length + idxHint) / Math.max(1, state.nodes.length + 1)) * Math.PI * 2;
+    const radius = 90 + (state.nodes.length % 4) * 38;
+    const created = {
+      node_id: nid,
+      title: raw.title || raw.slug || nid,
+      space: sp,
+      kind: raw.kind || 'note',
+      pinned: Boolean(raw.pinned),
+      tags: Array.isArray(raw.tags) ? raw.tags : [],
+      x: Math.cos(angle) * radius,
+      y: Math.sin(angle) * radius,
+      vx: 0,
+      vy: 0,
+    };
+    state.nodes.push(created);
+    return created;
+  }
+
+  function mergeEdges(edges) {
+    if (!Array.isArray(edges) || edges.length === 0) return;
+    const nodeIds = new Set(state.nodes.map((n) => n.node_id));
+    const existingKeys = new Set(state.edges.map((e) => `${e.src}->${e.dst}:${e.rel || ''}`));
+    for (const e of edges) {
+      if (!e || !e.src || !e.dst) continue;
+      if (!nodeIds.has(e.src) || !nodeIds.has(e.dst)) continue;
+      const key = `${e.src}->${e.dst}:${e.rel || ''}`;
+      if (!existingKeys.has(key)) {
+        existingKeys.add(key);
+        state.edges.push({ src: e.src, dst: e.dst, rel: e.rel || 'link' });
+      }
+    }
+  }
+
+  async function ensureNeighborhoodLoaded(nodeId, space, depth = 2) {
+    if (!nodeId) return;
+    try {
+      const args = { node_id: nodeId, depth };
+      if (space) args.space = space;
+      const res = await ctx.rpc('brain.neighbors', args);
+      if (destroyed || !res?.ok || !res.data) return;
+      const neighbors = Array.isArray(res.data.neighbors) ? res.data.neighbors : [];
+      neighbors.forEach((n, idx) => upsertNode(n, idx));
+      mergeEdges(res.data.edges);
+    } catch {
+      // Non-fatal
+    }
+  }
 
   async function loadGraphData() {
     let rawNotes = [];
@@ -139,7 +173,6 @@ export async function renderView(container, ctx) {
       rawNotes = [];
     }
 
-    // Preserve existing positions for smooth layout updates
     const prevPos = new Map(state.nodes.map((n) => [n.node_id, { x: n.x, y: n.y }]));
     const spaceSet = new Set(['global']);
 
@@ -166,8 +199,7 @@ export async function renderView(container, ctx) {
     state.spaces = Array.from(spaceSet).sort();
 
     // Fetch real edges via brain.neighbors for up to 30 nodes (batched)
-    const nodeIds = new Set(state.nodes.map((n) => n.node_id));
-    const edgeMap = new Map();
+    state.edges = [];
     const sample = state.nodes.slice(0, 30);
     const neighborResults = await Promise.allSettled(
       sample.map((n) => ctx.rpc('brain.neighbors', { node_id: n.node_id, space: n.space, depth: 1 }))
@@ -175,17 +207,16 @@ export async function renderView(container, ctx) {
 
     for (const r of neighborResults) {
       if (r.status !== 'fulfilled' || !r.value?.ok || !r.value.data) continue;
-      const edges = Array.isArray(r.value.data.edges) ? r.value.data.edges : [];
-      for (const e of edges) {
-        if (!e || !e.src || !e.dst) continue;
-        if (!nodeIds.has(e.src) || !nodeIds.has(e.dst)) continue;
-        const key = `${e.src}->${e.dst}:${e.rel || ''}`;
-        if (!edgeMap.has(key)) {
-          edgeMap.set(key, { src: e.src, dst: e.dst, rel: e.rel || 'link' });
-        }
-      }
+      mergeEdges(r.value.data.edges);
     }
-    state.edges = Array.from(edgeMap.values());
+
+    if (state.selectedNodeId && state.hopFilter !== 'all') {
+      await ensureNeighborhoodLoaded(
+        state.selectedNodeId,
+        state.activeNote?.space,
+        state.hopFilter === '2hop' ? 2 : 1
+      );
+    }
   }
 
   async function loadObsidianStatus() {
@@ -193,6 +224,116 @@ export async function renderView(container, ctx) {
       state.obsidian = await ctx.apiGet('/v1/brain/obsidian');
     } catch {
       state.obsidian = null;
+    }
+  }
+
+  async function loadLibrarianActivity() {
+    state.librarianError = null;
+    try {
+      const res = await fetch('/v1/brain/librarian/activity?limit=15', {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+      });
+      if (res.status === 401) {
+        await ctx.refreshBootstrap().catch(() => {});
+        return;
+      }
+      if (res.ok) {
+        const data = await res.json();
+        if (destroyed) return;
+        state.librarianActivity = Array.isArray(data?.activity)
+          ? data.activity
+          : Array.isArray(data?.items)
+            ? data.items
+            : [];
+        state.librarianUndoneCount = Number(data?.undone_count ?? 0);
+        return;
+      }
+      if (res.status !== 404 && res.status !== 405) {
+        const errBody = await res.json().catch(() => null);
+        throw new Error(errBody?.detail || errBody?.error?.message || `HTTP ${res.status}`);
+      }
+    } catch (err) {
+      if (err && !String(err.message || '').includes('404')) {
+        state.librarianError = err.message || String(err);
+      }
+    }
+
+    try {
+      const rpcRes = await ctx.rpc('brain.librarian.activity', { limit: 15 });
+      if (destroyed) return;
+      if (rpcRes && rpcRes.ok && rpcRes.data) {
+        state.librarianActivity = Array.isArray(rpcRes.data.activity) ? rpcRes.data.activity : [];
+        state.librarianUndoneCount = Number(rpcRes.data.undone_count ?? 0);
+        state.librarianError = null;
+      } else if (rpcRes && !rpcRes.ok) {
+        state.librarianError = rpcRes.error?.message || 'Unable to load Librarian activity';
+      }
+    } catch (rpcErr) {
+      if (!destroyed) {
+        state.librarianError = rpcErr?.message || String(rpcErr);
+      }
+    }
+  }
+
+  async function undoLibrarianNote(nodeId, space) {
+    if (!nodeId || state.librarianBusyId) return;
+    state.librarianBusyId = nodeId;
+    render();
+    try {
+      let undonePayload = null;
+      const body = { node_id: nodeId };
+      if (space) body.space = space;
+
+      const res = await fetch('/v1/brain/librarian/undo', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+      if (res.status === 401) {
+        await ctx.refreshBootstrap().catch(() => {});
+        throw new Error('Authentication required (HTTP 401)');
+      }
+      if (res.ok) {
+        undonePayload = await res.json();
+      } else if (res.status === 404 || res.status === 405) {
+        const rpcRes = await ctx.rpc('brain.librarian.undo', body);
+        if (!rpcRes || !rpcRes.ok) {
+          throw new Error(rpcRes?.error?.message || 'Undo failed');
+        }
+        undonePayload = rpcRes.data;
+      } else {
+        const errBody = await res.json().catch(() => null);
+        throw new Error(errBody?.detail || errBody?.error?.message || `HTTP ${res.status}`);
+      }
+
+      if (destroyed) return;
+      const targetId = undonePayload?.node_id || nodeId;
+      showToast(`Undone Librarian note '${undonePayload?.title || targetId}'`, 'ok', 2800);
+      if (state.selectedNodeId === targetId) {
+        state.selectedNodeId = null;
+        state.activeNote = null;
+        state.backlinks = [];
+        state.draft = {
+          title: '',
+          space: state.spaceFilter !== 'all' ? state.spaceFilter : 'global',
+          kind: state.kindFilter !== 'all' ? state.kindFilter : 'note',
+          tags: '',
+          body: '',
+          pinned: false,
+        };
+      }
+      await Promise.all([loadGraphData(), loadLibrarianActivity()]);
+    } catch (err) {
+      showToast(`Undo failed: ${err?.message || err}`, 'err');
+    } finally {
+      state.librarianBusyId = null;
+      if (!destroyed) render();
     }
   }
 
@@ -220,6 +361,14 @@ export async function renderView(container, ctx) {
         body: note.body || '',
         pinned: Boolean(note.pinned),
       };
+      upsertNode(note);
+      if (state.hopFilter !== 'all') {
+        await ensureNeighborhoodLoaded(
+          state.selectedNodeId,
+          note.space,
+          state.hopFilter === '2hop' ? 2 : 1
+        );
+      }
       if (!destroyed) render();
     } catch (err) {
       showToast(err?.message || String(err), 'err');
@@ -230,7 +379,7 @@ export async function renderView(container, ctx) {
     state.selectedNodeId = null;
     state.activeNote = null;
     state.backlinks = [];
-    state.previewMode = false;
+    if (state.editorMode === 'preview') state.editorMode = 'edit';
     state.draft = {
       title: '',
       space: state.spaceFilter !== 'all' ? state.spaceFilter : 'global',
@@ -273,7 +422,7 @@ export async function renderView(container, ctx) {
       }
       showToast(`Saved '${title}'`, 'ok');
       const savedId = res.data.node_id || res.data.id;
-      await loadGraphData();
+      await Promise.all([loadGraphData(), loadLibrarianActivity()]);
       if (savedId) {
         await openNote(savedId, args.space);
       } else if (!destroyed) {
@@ -310,23 +459,236 @@ export async function renderView(container, ctx) {
     }
   }
 
-  async function runHybridSearch(q) {
+  async function runHybridSearch(q, { renderNow = true } = {}) {
     const query = (q || '').trim();
     state.searchQuery = query;
     if (!query) {
       state.searchResults = null;
-      render();
-      return;
+      if (renderNow) render();
+      return [];
     }
     try {
       const sp = new URLSearchParams({ q: query, limit: '20' });
       if (state.spaceFilter !== 'all') sp.set('space', state.spaceFilter);
       if (state.kindFilter !== 'all') sp.set('kind', state.kindFilter);
       const res = await ctx.apiGet(`/v1/brain/search?${sp.toString()}`);
-      state.searchResults = Array.isArray(res?.results) ? res.results : [];
-      if (!destroyed) render();
+      const results = Array.isArray(res?.results) ? res.results : [];
+      state.searchResults = results;
+      if (!destroyed && renderNow) render();
+      return results;
     } catch (err) {
       showToast(`Search failed: ${err?.message || err}`, 'err');
+      return [];
+    }
+  }
+
+  function getFilteredGraph() {
+    let visibleNodes = state.nodes;
+    const normTag = state.tagFilter.trim().toLowerCase();
+    if (normTag) {
+      visibleNodes = visibleNodes.filter(
+        (n) =>
+          Array.isArray(n.tags) &&
+          n.tags.some((t) => String(t).trim().toLowerCase() === normTag)
+      );
+    }
+
+    if (state.hopFilter !== 'all' && state.selectedNodeId) {
+      const maxDepth = state.hopFilter === '2hop' ? 2 : 1;
+      const adj = new Map();
+      for (const e of state.edges) {
+        if (!adj.has(e.src)) adj.set(e.src, new Set());
+        if (!adj.has(e.dst)) adj.set(e.dst, new Set());
+        adj.get(e.src).add(e.dst);
+        adj.get(e.dst).add(e.src);
+      }
+      const allowedIds = new Set([state.selectedNodeId]);
+      let frontier = [state.selectedNodeId];
+      for (let hop = 0; hop < maxDepth; hop++) {
+        const next = [];
+        for (const cur of frontier) {
+          const neighbors = adj.get(cur);
+          if (!neighbors) continue;
+          for (const nb of neighbors) {
+            if (!allowedIds.has(nb)) {
+              allowedIds.add(nb);
+              next.push(nb);
+            }
+          }
+        }
+        frontier = next;
+      }
+      visibleNodes = visibleNodes.filter((n) => allowedIds.has(n.node_id));
+      // Ensure selected node itself remains visible even if filtered by tag earlier
+      if (!visibleNodes.some((n) => n.node_id === state.selectedNodeId)) {
+        const selNode = state.nodes.find((n) => n.node_id === state.selectedNodeId);
+        if (selNode) visibleNodes = [selNode, ...visibleNodes];
+      }
+    }
+
+    const visibleIds = new Set(visibleNodes.map((n) => n.node_id));
+    const visibleEdges = state.edges.filter((e) => visibleIds.has(e.src) && visibleIds.has(e.dst));
+    return { nodes: visibleNodes, edges: visibleEdges };
+  }
+
+  function closeWikilinkPopover() {
+    if (!state.wikilink.open) return;
+    state.wikilink.open = false;
+    state.wikilink.items = [];
+    state.wikilink.activeIdx = 0;
+    updateWikilinkPopoverDom();
+  }
+
+  function updateWikilinkPopoverDom() {
+    const pop = container.querySelector('#brain-wikilink-popover');
+    if (!pop) return;
+    if (!state.wikilink.open) {
+      pop.classList.add('hidden');
+      pop.innerHTML = '';
+      return;
+    }
+    pop.classList.remove('hidden');
+    if (state.wikilink.items.length === 0) {
+      pop.innerHTML = `<div class="wikilink-popover-empty mono">No matching notes</div>`;
+      return;
+    }
+    pop.innerHTML = state.wikilink.items
+      .map((item, idx) => {
+        const active = idx === state.wikilink.activeIdx;
+        return `
+          <button
+            type="button"
+            role="option"
+            aria-selected="${active ? 'true' : 'false'}"
+            class="wikilink-popover-item${active ? ' active' : ''}"
+            data-wiki-idx="${idx}"
+          >
+            <span class="wikilink-item-title">${esc(item.title || item.node_id)}</span>
+            <span class="wikilink-item-meta mono">${esc(item.space || 'global')} · ${esc(item.kind || 'note')}</span>
+          </button>
+        `;
+      })
+      .join('');
+
+    pop.querySelectorAll('[data-wiki-idx]').forEach((btn) => {
+      btn.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        const idx = Number(btn.getAttribute('data-wiki-idx'));
+        const item = state.wikilink.items[idx];
+        if (item) acceptWikilinkSuggestion(item);
+      });
+    });
+  }
+
+  function wirePreviewWikilinks(scopeEl) {
+    if (!scopeEl) return;
+    scopeEl.querySelectorAll('[data-wikilink]').forEach((a) => {
+      a.addEventListener('click', (e) => {
+        e.preventDefault();
+        const target = a.getAttribute('data-wikilink');
+        if (!target) return;
+        const match = state.nodes.find(
+          (n) => n.node_id === target || n.title.toLowerCase() === target.toLowerCase()
+        );
+        if (match) {
+          openNote(match.node_id, match.space);
+        } else {
+          runHybridSearch(target);
+        }
+      });
+    });
+  }
+
+  function updateSplitPreviewDom() {
+    if (state.editorMode !== 'split') return;
+    const previewEl = container.querySelector('#brain-md-preview');
+    if (previewEl) {
+      previewEl.innerHTML = renderSafeMarkdown(state.draft.body);
+      wirePreviewWikilinks(previewEl);
+    }
+  }
+
+  function acceptWikilinkSuggestion(item) {
+    const bodyEl = container.querySelector('#brain-note-body');
+    if (!bodyEl || !item) return;
+    const { startIdx, endIdx } = state.wikilink;
+    const val = bodyEl.value;
+    const safeStart = Math.max(0, Math.min(startIdx, val.length));
+    let safeEnd = Math.max(safeStart, Math.min(endIdx, val.length));
+    if (val.slice(safeEnd, safeEnd + 2) === ']]') {
+      safeEnd += 2;
+    }
+    const title = String(item.title || item.node_id || '').trim();
+    const insertion = `[[${title}]]`;
+    bodyEl.value = val.slice(0, safeStart) + insertion + val.slice(safeEnd);
+    const caret = safeStart + insertion.length;
+    state.draft.body = bodyEl.value;
+    bodyEl.focus();
+    bodyEl.setSelectionRange(caret, caret);
+    closeWikilinkPopover();
+    updateSplitPreviewDom();
+  }
+
+  function filterLocalWikilinkNodes(prefix) {
+    const q = prefix.trim().toLowerCase();
+    return state.nodes
+      .filter((n) => {
+        if (!q) return true;
+        return (
+          String(n.title || '').toLowerCase().includes(q) ||
+          String(n.node_id || '').toLowerCase().includes(q)
+        );
+      })
+      .slice(0, 10);
+  }
+
+  function detectWikilinkTrigger(bodyEl) {
+    if (!bodyEl) return;
+    const pos = bodyEl.selectionStart ?? bodyEl.value.length;
+    const before = bodyEl.value.slice(0, pos);
+    const openIdx = before.lastIndexOf('[[');
+    if (openIdx < 0) {
+      closeWikilinkPopover();
+      return;
+    }
+    const between = before.slice(openIdx + 2);
+    if (between.includes(']]') || between.includes('\n')) {
+      closeWikilinkPopover();
+      return;
+    }
+    const localHits = filterLocalWikilinkNodes(between);
+    state.wikilink.open = true;
+    state.wikilink.startIdx = openIdx;
+    state.wikilink.endIdx = pos;
+    state.wikilink.query = between;
+    state.wikilink.items = localHits;
+    state.wikilink.activeIdx = 0;
+    updateWikilinkPopoverDom();
+
+    if (wikiDebounce) clearTimeout(wikiDebounce);
+    const cleanQ = between.trim();
+    if (cleanQ.length >= 2 && localHits.length < 6) {
+      const seq = ++wikiSearchSeq;
+      wikiDebounce = setTimeout(async () => {
+        try {
+          const res = await ctx.apiGet(`/v1/brain/search?q=${encodeURIComponent(cleanQ)}&limit=8`);
+          if (destroyed || seq !== wikiSearchSeq || !state.wikilink.open) return;
+          const remote = Array.isArray(res?.results) ? res.results : [];
+          const seen = new Set(localHits.map((n) => n.node_id));
+          const merged = [...localHits];
+          for (const r of remote) {
+            if (r?.node_id && !seen.has(r.node_id)) {
+              seen.add(r.node_id);
+              merged.push(r);
+            }
+          }
+          state.wikilink.items = merged.slice(0, 10);
+          state.wikilink.activeIdx = 0;
+          updateWikilinkPopoverDom();
+        } catch {
+          // ignore live search errors while typing
+        }
+      }, 150);
     }
   }
 
@@ -429,7 +791,7 @@ export async function renderView(container, ctx) {
         throw new Error(res?.error?.message || 'Obsidian sync failed');
       }
       showToast('Obsidian sync completed', 'ok');
-      await Promise.all([loadObsidianStatus(), loadGraphData()]);
+      await Promise.all([loadObsidianStatus(), loadGraphData(), loadLibrarianActivity()]);
     } catch (err) {
       showToast(`Sync failed: ${err?.message || err}`, 'err');
     } finally {
@@ -438,7 +800,7 @@ export async function renderView(container, ctx) {
     }
   }
 
-  function mountGraphCanvas() {
+  function mountGraphCanvas(graphSubset) {
     if (rafId) {
       cancelAnimationFrame(rafId);
       rafId = null;
@@ -448,13 +810,16 @@ export async function renderView(container, ctx) {
     const gctx = canvas.getContext('2d');
     if (!gctx) return;
 
+    const visNodes = graphSubset?.nodes || state.nodes;
+    const visEdges = graphSubset?.edges || state.edges;
+
     let draggingNode = null;
     let panning = false;
     let panStart = { x: 0, y: 0 };
     let pointerDownPos = { x: 0, y: 0 };
     let moved = false;
 
-    const nodeMap = new Map(state.nodes.map((n) => [n.node_id, n]));
+    const nodeMap = new Map(visNodes.map((n) => [n.node_id, n]));
 
     function resize() {
       const rect = canvas.getBoundingClientRect();
@@ -476,8 +841,8 @@ export async function renderView(container, ctx) {
     }
 
     function hitTest(wx, wy) {
-      for (let i = state.nodes.length - 1; i >= 0; i--) {
-        const n = state.nodes[i];
+      for (let i = visNodes.length - 1; i >= 0; i--) {
+        const n = visNodes[i];
         const r = n.pinned ? 11 : 8;
         const dx = wx - n.x;
         const dy = wy - n.y;
@@ -523,7 +888,7 @@ export async function renderView(container, ctx) {
       }
     };
 
-    const endPointer = (e) => {
+    const endPointer = () => {
       if (draggingNode && !moved) {
         const clicked = draggingNode;
         draggingNode = null;
@@ -546,17 +911,15 @@ export async function renderView(container, ctx) {
     };
 
     function stepPhysics() {
-      const nodes = state.nodes;
-      const nLen = nodes.length;
+      const nLen = visNodes.length;
       if (nLen === 0) return;
 
-      // Repulsion
       for (let i = 0; i < nLen; i++) {
         for (let j = i + 1; j < nLen; j++) {
-          const a = nodes[i];
-          const b = nodes[j];
-          let dx = b.x - a.x;
-          let dy = b.y - a.y;
+          const a = visNodes[i];
+          const b = visNodes[j];
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
           const distSq = dx * dx + dy * dy + 16;
           const dist = Math.sqrt(distSq);
           const force = 1400 / distSq;
@@ -569,8 +932,7 @@ export async function renderView(container, ctx) {
         }
       }
 
-      // Spring attraction along edges
-      for (const e of state.edges) {
+      for (const e of visEdges) {
         const a = nodeMap.get(e.src);
         const b = nodeMap.get(e.dst);
         if (!a || !b) continue;
@@ -587,8 +949,7 @@ export async function renderView(container, ctx) {
         b.vy -= fy;
       }
 
-      // Center gravity + damping
-      for (const n of nodes) {
+      for (const n of visNodes) {
         if (n === draggingNode) continue;
         n.vx += -n.x * 0.004;
         n.vy += -n.y * 0.004;
@@ -617,10 +978,9 @@ export async function renderView(container, ctx) {
       gctx.translate(w / 2 + state.cam.x, h / 2 + state.cam.y);
       gctx.scale(state.cam.scale, state.cam.scale);
 
-      // Draw edges
       gctx.strokeStyle = borderColor;
       gctx.lineWidth = 1.2;
-      for (const e of state.edges) {
+      for (const e of visEdges) {
         const a = nodeMap.get(e.src);
         const b = nodeMap.get(e.dst);
         if (!a || !b) continue;
@@ -630,8 +990,7 @@ export async function renderView(container, ctx) {
         gctx.stroke();
       }
 
-      // Draw nodes
-      for (const n of state.nodes) {
+      for (const n of visNodes) {
         const isSel = n.node_id === state.selectedNodeId;
         const r = n.pinned ? 10 : 7.5;
         gctx.beginPath();
@@ -645,7 +1004,6 @@ export async function renderView(container, ctx) {
           gctx.stroke();
         }
 
-        // Label
         gctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
         gctx.fillStyle = isSel ? inkColor : mutedColor;
         gctx.textAlign = 'center';
@@ -660,9 +1018,120 @@ export async function renderView(container, ctx) {
     rafId = requestAnimationFrame(draw);
   }
 
+  function renderEditorWorkspace() {
+    const textareaHtml = `
+      <div class="brain-textarea-wrap">
+        <div id="brain-wikilink-popover" class="wikilink-popover hidden" role="listbox" aria-label="Wikilink note suggestions"></div>
+        <textarea
+          id="brain-note-body"
+          class="textarea mono brain-md-textarea"
+          placeholder="Write Markdown here... Type [[ to autocomplete graph wikilinks."
+          aria-label="Note markdown body"
+        >${esc(state.draft.body)}</textarea>
+      </div>
+    `;
+    const previewHtml = `<div id="brain-md-preview" class="brain-md-preview">${renderSafeMarkdown(state.draft.body)}</div>`;
+
+    if (state.editorMode === 'preview') {
+      return previewHtml;
+    }
+    if (state.editorMode === 'split') {
+      return `
+        <div class="brain-editor-split">
+          ${textareaHtml}
+          ${previewHtml}
+        </div>
+      `;
+    }
+    return textareaHtml;
+  }
+
+  function renderLibrarianPanel() {
+    return `
+      <section class="panel brain-librarian-panel">
+        <div class="panel-header">
+          <div class="panel-title">
+            Librarian Activity
+            <span class="badge badge-neutral mono">${state.librarianActivity.length}</span>
+            ${
+              state.librarianUndoneCount > 0
+                ? `<span class="badge badge-info mono">${state.librarianUndoneCount} undone</span>`
+                : ''
+            }
+          </div>
+          <button type="button" id="brain-librarian-refresh" class="btn btn-ghost btn-xs" title="Refresh Librarian activity">↻</button>
+        </div>
+        <div class="panel-body">
+          ${
+            state.librarianError
+              ? `<div class="text-muted" style="font-size:11px;">${esc(state.librarianError)}</div>`
+              : state.librarianActivity.length === 0
+                ? `<div class="text-dim" style="font-size:11px;">No Librarian auto-extracted notes yet. Background passes extract facts &amp; decisions from conversations and runs.</div>`
+                : `<div class="librarian-activity-list">
+                    ${state.librarianActivity
+                      .map((item) => {
+                        const nid = item.node_id || '';
+                        const sp = item.space || 'global';
+                        const isBusy = state.librarianBusyId === nid;
+                        return `
+                          <div class="librarian-activity-item">
+                            <div class="librarian-activity-head">
+                              <div class="librarian-activity-title-row">
+                                <strong class="librarian-activity-title">${esc(item.title || nid)}</strong>
+                                ${badge(item.kind || 'note', item.kind === 'fact' ? 'ok' : item.kind === 'decision' ? 'warn' : 'info')}
+                                <span class="badge badge-neutral mono">${esc(sp)}</span>
+                                ${
+                                  item.conflict_resolved
+                                    ? badge(item.conflict_rel || 'conflict resolved', 'warn')
+                                    : ''
+                                }
+                              </div>
+                              <div class="librarian-activity-actions">
+                                <button
+                                  type="button"
+                                  class="btn btn-ghost btn-xs"
+                                  data-lib-view="${esc(nid)}"
+                                  data-lib-space="${esc(sp)}"
+                                >
+                                  View
+                                </button>
+                                <button
+                                  type="button"
+                                  class="btn btn-danger btn-xs"
+                                  data-lib-undo="${esc(nid)}"
+                                  data-lib-space="${esc(sp)}"
+                                  ${isBusy ? 'disabled' : ''}
+                                >
+                                  ${isBusy ? 'Undoing...' : 'Undo'}
+                                </button>
+                              </div>
+                            </div>
+                            <div class="librarian-activity-meta mono text-dim">
+                              ${item.provenance_event_id ? `<span title="Provenance event ${esc(item.provenance_event_id)}">evt:${esc(shortHash(item.provenance_event_id, 8, 4))}</span>` : '<span>librarian</span>'}
+                              <span>·</span>
+                              <span>${esc(fmtTime(item.updated_at || item.created_at))}</span>
+                            </div>
+                            ${item.snippet ? `<div class="librarian-activity-snippet">${esc(item.snippet.slice(0, 180))}</div>` : ''}
+                          </div>
+                        `;
+                      })
+                      .join('')}
+                  </div>`
+          }
+        </div>
+      </section>
+    `;
+  }
+
   function render() {
     const obs = state.obsidian || {};
     const obsConnected = Boolean(obs.connected);
+    const graphSubset = getFilteredGraph();
+
+    const parsedDraftTags = (state.draft.tags || '')
+      .split(',')
+      .map((t) => t.trim())
+      .filter(Boolean);
 
     const searchDropdownHtml =
       state.searchResults !== null
@@ -746,6 +1215,12 @@ export async function renderView(container, ctx) {
               ).join('')}
             </select>
 
+            ${
+              state.tagFilter
+                ? `<button type="button" id="brain-clear-tag-filter" class="btn btn-xs badge-info mono" title="Clear active tag filter">tag:#${esc(state.tagFilter)} ✕</button>`
+                : ''
+            }
+
             <button type="button" id="brain-new-note-btn" class="btn btn-primary btn-sm">+ New Note</button>
             <button type="button" id="brain-refresh-btn" class="btn btn-ghost btn-sm" title="Refresh graph">↻</button>
           </div>
@@ -756,9 +1231,14 @@ export async function renderView(container, ctx) {
         <div class="brain-split">
           <div class="brain-left-col">
             <section class="panel brain-graph-panel">
-              <div class="panel-header">
-                <div class="panel-title">Knowledge Graph <span class="mono text-dim" style="font-weight:400;">(${state.nodes.length} nodes · ${state.edges.length} edges)</span></div>
-                <div style="display:flex;gap:4px;">
+              <div class="panel-header" style="flex-wrap:wrap;gap:8px;">
+                <div class="panel-title">Knowledge Graph <span class="mono text-dim" style="font-weight:400;">(${graphSubset.nodes.length} nodes · ${graphSubset.edges.length} edges)</span></div>
+                <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                  <div class="segmented-control" role="group" aria-label="Graph neighborhood filter">
+                    <button type="button" class="btn btn-xs${state.hopFilter === 'all' ? ' btn-primary' : ' btn-ghost'}" data-hop-filter="all">All</button>
+                    <button type="button" class="btn btn-xs${state.hopFilter === '1hop' ? ' btn-primary' : ' btn-ghost'}" data-hop-filter="1hop">1-Hop</button>
+                    <button type="button" class="btn btn-xs${state.hopFilter === '2hop' ? ' btn-primary' : ' btn-ghost'}" data-hop-filter="2hop">2-Hop</button>
+                  </div>
                   <button type="button" id="graph-zoom-in" class="btn btn-ghost btn-xs" title="Zoom in">+</button>
                   <button type="button" id="graph-zoom-out" class="btn btn-ghost btn-xs" title="Zoom out">−</button>
                   <button type="button" id="graph-zoom-reset" class="btn btn-ghost btn-xs" title="Reset view">Reset</button>
@@ -767,17 +1247,27 @@ export async function renderView(container, ctx) {
               <div class="brain-graph-stage">
                 <canvas id="brain-graph-canvas" class="brain-canvas" aria-label="Brain knowledge graph"></canvas>
                 ${
-                  state.nodes.length === 0
+                  graphSubset.nodes.length === 0
                     ? `<div class="brain-graph-empty">
-                        ${emptyState('Brain graph is empty', 'Create your first note or connect an Obsidian Vault to populate the graph.')}
-                        <button type="button" id="brain-empty-new-btn" class="btn btn-primary btn-sm">+ Create First Note</button>
+                        ${
+                          state.nodes.length === 0
+                            ? emptyState('Brain graph is empty', 'Create your first note or connect an Obsidian Vault to populate the graph.')
+                            : emptyState('No nodes match current filter', 'Clear the active tag or neighborhood filter to view all notes.')
+                        }
+                        ${
+                          state.nodes.length === 0
+                            ? `<button type="button" id="brain-empty-new-btn" class="btn btn-primary btn-sm">+ Create First Note</button>`
+                            : ''
+                        }
                       </div>`
                     : ''
                 }
               </div>
             </section>
 
-            <section class="panel">
+            ${renderLibrarianPanel()}
+
+            <section class="panel" style="margin-bottom:0;">
               <div class="panel-header">
                 <div class="panel-title">Obsidian Vault / MCP</div>
                 ${badge(obsConnected ? 'CONNECTED' : 'NOT CONNECTED', obsConnected ? 'ok' : 'neutral')}
@@ -806,14 +1296,16 @@ export async function renderView(container, ctx) {
           </div>
 
           <section class="panel brain-editor-panel">
-            <div class="panel-header">
+            <div class="panel-header" style="flex-wrap:wrap;gap:8px;">
               <div class="panel-title">
                 ${state.selectedNodeId ? `Note Editor · <span class="mono text-dim">${esc(state.selectedNodeId)}</span>` : 'New Brain Note'}
               </div>
-              <div style="display:flex;gap:6px;align-items:center;">
-                <button type="button" id="brain-preview-toggle" class="btn btn-ghost btn-xs">
-                  ${state.previewMode ? 'Edit' : 'Preview'}
-                </button>
+              <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                <div class="segmented-control brain-editor-mode-toggle" role="group" aria-label="Editor view mode">
+                  <button type="button" class="btn btn-xs${state.editorMode === 'edit' ? ' btn-primary' : ' btn-ghost'}" data-editor-mode="edit">Edit</button>
+                  <button type="button" class="btn btn-xs${state.editorMode === 'split' ? ' btn-primary' : ' btn-ghost'}" data-editor-mode="split">Split</button>
+                  <button type="button" class="btn btn-xs${state.editorMode === 'preview' ? ' btn-primary' : ' btn-ghost'}" data-editor-mode="preview">Preview</button>
+                </div>
                 ${
                   state.selectedNodeId
                     ? `<button type="button" id="brain-pin-btn" class="btn btn-xs${state.draft.pinned ? ' btn-primary' : ''}">
@@ -857,15 +1349,18 @@ export async function renderView(container, ctx) {
                 aria-label="Note tags"
               />
               ${
-                state.previewMode
-                  ? `<div id="brain-md-preview" class="brain-md-preview">${renderSafeMarkdown(state.draft.body)}</div>`
-                  : `<textarea
-                      id="brain-note-body"
-                      class="textarea mono brain-md-textarea"
-                      placeholder="Write Markdown here... Use [[Note Title]] to create graph wikilinks."
-                      aria-label="Note markdown body"
-                    >${esc(state.draft.body)}</textarea>`
+                parsedDraftTags.length > 0
+                  ? `<div class="brain-tag-chips">
+                      ${parsedDraftTags
+                        .map((t) => {
+                          const isActive = state.tagFilter.toLowerCase() === t.toLowerCase();
+                          return `<button type="button" class="brain-tag-chip mono${isActive ? ' active' : ''}" data-filter-tag="${esc(t)}" title="Filter graph by #${esc(t)}">#${esc(t)}</button>`;
+                        })
+                        .join('')}
+                    </div>`
+                  : ''
               }
+              ${renderEditorWorkspace()}
               ${backlinksHtml}
             </div>
           </section>
@@ -898,13 +1393,62 @@ export async function renderView(container, ctx) {
       if (!destroyed) render();
     });
 
+    container.querySelector('#brain-clear-tag-filter')?.addEventListener('click', () => {
+      state.tagFilter = '';
+      render();
+    });
+
+    container.querySelectorAll('[data-filter-tag]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tag = btn.getAttribute('data-filter-tag') || '';
+        state.tagFilter = state.tagFilter.toLowerCase() === tag.toLowerCase() ? '' : tag;
+        render();
+      });
+    });
+
+    container.querySelectorAll('[data-hop-filter]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const hop = btn.getAttribute('data-hop-filter') || 'all';
+        state.hopFilter = hop;
+        if (hop !== 'all' && state.selectedNodeId) {
+          await ensureNeighborhoodLoaded(
+            state.selectedNodeId,
+            state.activeNote?.space,
+            hop === '2hop' ? 2 : 1
+          );
+        }
+        if (!destroyed) render();
+      });
+    });
+
     container.querySelector('#brain-new-note-btn')?.addEventListener('click', startNewNote);
     container.querySelector('#brain-empty-new-btn')?.addEventListener('click', startNewNote);
 
     container.querySelector('#brain-refresh-btn')?.addEventListener('click', async () => {
-      await Promise.all([loadGraphData(), loadObsidianStatus()]);
+      await Promise.all([loadGraphData(), loadObsidianStatus(), loadLibrarianActivity()]);
       showToast('Brain graph refreshed', 'ok', 1800);
       if (!destroyed) render();
+    });
+
+    container.querySelector('#brain-librarian-refresh')?.addEventListener('click', async () => {
+      await loadLibrarianActivity();
+      if (!destroyed) render();
+    });
+
+    container.querySelectorAll('[data-lib-view]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nid = btn.getAttribute('data-lib-view');
+        const sp = btn.getAttribute('data-lib-space') || null;
+        if (nid) openNote(nid, sp);
+      });
+    });
+
+    container.querySelectorAll('[data-lib-undo]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nid = btn.getAttribute('data-lib-undo');
+        const sp = btn.getAttribute('data-lib-space') || null;
+        if (nid) undoLibrarianNote(nid, sp);
+      });
     });
 
     container.querySelector('#graph-zoom-in')?.addEventListener('click', () => {
@@ -920,9 +1464,11 @@ export async function renderView(container, ctx) {
     container.querySelector('#obs-connect-btn')?.addEventListener('click', openObsidianModal);
     container.querySelector('#obs-sync-btn')?.addEventListener('click', syncObsidianNow);
 
-    container.querySelector('#brain-preview-toggle')?.addEventListener('click', () => {
-      state.previewMode = !state.previewMode;
-      render();
+    container.querySelectorAll('[data-editor-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.editorMode = btn.getAttribute('data-editor-mode') || 'edit';
+        render();
+      });
     });
     container.querySelector('#brain-pin-btn')?.addEventListener('click', togglePin);
     container.querySelector('#brain-save-btn')?.addEventListener('click', saveNote);
@@ -939,8 +1485,37 @@ export async function renderView(container, ctx) {
     container.querySelector('#brain-note-tags')?.addEventListener('input', (e) => {
       state.draft.tags = e.target.value;
     });
-    container.querySelector('#brain-note-body')?.addEventListener('input', (e) => {
+
+    const bodyEl = container.querySelector('#brain-note-body');
+    bodyEl?.addEventListener('input', (e) => {
       state.draft.body = e.target.value;
+      updateSplitPreviewDom();
+      detectWikilinkTrigger(bodyEl);
+    });
+    bodyEl?.addEventListener('blur', () => {
+      setTimeout(() => {
+        if (!destroyed) closeWikilinkPopover();
+      }, 150);
+    });
+    bodyEl?.addEventListener('keydown', (e) => {
+      if (!state.wikilink.open || state.wikilink.items.length === 0) return;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        state.wikilink.activeIdx = (state.wikilink.activeIdx + 1) % state.wikilink.items.length;
+        updateWikilinkPopoverDom();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        state.wikilink.activeIdx =
+          (state.wikilink.activeIdx - 1 + state.wikilink.items.length) % state.wikilink.items.length;
+        updateWikilinkPopoverDom();
+      } else if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        const item = state.wikilink.items[state.wikilink.activeIdx];
+        if (item) acceptWikilinkSuggestion(item);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        closeWikilinkPopover();
+      }
     });
 
     container.querySelectorAll('[data-open-node]').forEach((btn) => {
@@ -951,29 +1526,38 @@ export async function renderView(container, ctx) {
       });
     });
 
-    container.querySelectorAll('[data-wikilink]').forEach((a) => {
-      a.addEventListener('click', (e) => {
-        e.preventDefault();
-        const target = a.getAttribute('data-wikilink');
-        if (!target) return;
-        const match = state.nodes.find(
-          (n) => n.node_id === target || n.title.toLowerCase() === target.toLowerCase()
-        );
-        if (match) {
-          openNote(match.node_id, match.space);
-        } else {
-          runHybridSearch(target);
-        }
-      });
-    });
+    wirePreviewWikilinks(container.querySelector('#brain-md-preview'));
 
-    mountGraphCanvas();
+    mountGraphCanvas(graphSubset);
   }
 
-  await Promise.all([loadGraphData(), loadObsidianStatus()]);
+  await Promise.all([loadGraphData(), loadObsidianStatus(), loadLibrarianActivity()]);
   if (!destroyed) {
-    if (ctx.state.params?.action === 'new') {
+    const params = ctx.state.params || {};
+    if (params.action === 'new') {
       startNewNote();
+    } else if (params.node) {
+      await openNote(String(params.node).trim(), params.space ? String(params.space).trim() : null);
+    } else if (params.search) {
+      const q = String(params.search).trim();
+      const exactLocal = state.nodes.find(
+        (n) => n.node_id === q || String(n.title || '').toLowerCase() === q.toLowerCase()
+      );
+      if (exactLocal) {
+        await openNote(exactLocal.node_id, exactLocal.space);
+      } else {
+        const hits = await runHybridSearch(q, { renderNow: false });
+        const exactHit = hits.find(
+          (r) => r.node_id === q || String(r.title || '').toLowerCase() === q.toLowerCase()
+        );
+        if (exactHit) {
+          await openNote(exactHit.node_id, exactHit.space || null);
+        } else if (hits.length === 1) {
+          await openNote(hits[0].node_id, hits[0].space || null);
+        } else {
+          render();
+        }
+      }
     } else if (state.nodes.length > 0 && !state.selectedNodeId) {
       await openNote(state.nodes[0].node_id, state.nodes[0].space);
     } else {
@@ -983,6 +1567,7 @@ export async function renderView(container, ctx) {
 
   return () => {
     destroyed = true;
+    if (wikiDebounce) clearTimeout(wikiDebounce);
     if (rafId) {
       cancelAnimationFrame(rafId);
       rafId = null;

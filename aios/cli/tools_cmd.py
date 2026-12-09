@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from typing import Optional
+from typing import Any, Optional
 
 import click
 
@@ -11,14 +11,75 @@ from aios.cli.common import (
     emit_result,
     get_state,
     global_options,
+    invoke_command,
     parse_json_arg,
 )
 from aios.core.config import AIOSConfig
-from aios.core.errors import NotFoundError
+from aios.core.errors import NotFoundError, PolicyDeniedError
 from aios.core.models import CommandResult
 from aios.daemon.client import DaemonClient
 from aios.kernel.context import build_kernel
 from aios.kernel.dispatcher import CommandDispatcher
+
+
+def _get_shell_context(state: Any) -> tuple[Optional[dict[str, Any]], Optional[Any]]:
+    principal = getattr(state, "shell_principal", None)
+    shell_kctx = None
+    try:
+        from aios.daemon.routes_settings import _SHELL_KERNEL_CTX, _SHELL_PRINCIPAL
+
+        if principal is None:
+            principal = _SHELL_PRINCIPAL.get()
+        shell_kctx = _SHELL_KERNEL_CTX.get()
+    except Exception:
+        pass
+    return principal, shell_kctx
+
+
+def _export_filtered_shell_schemas(
+    kctx: Any,
+    *,
+    fmt: str,
+    prefix: Optional[str],
+    principal: Optional[dict[str, Any]],
+    agent_id: str,
+) -> list[dict[str, Any]]:
+    from aios.daemon.auth import _is_scope_allowed
+
+    is_root = bool(principal.get("is_root")) if principal is not None else (agent_id == "root")
+    eff_agent = str(principal.get("agent_id") or agent_id) if principal is not None else agent_id
+
+    allowed_names: set[str] = set()
+    allowed_tool_names: set[str] = set()
+    for spec in kctx.registry.list_specs(prefix=prefix):
+        if principal is not None and not is_root:
+            if not _is_scope_allowed(principal, spec.name, spec.required_capability):
+                continue
+        if not is_root and spec.required_capability:
+            try:
+                kctx.policy.authorize(eff_agent, spec.required_capability, resource=spec.name)
+            except PolicyDeniedError:
+                continue
+        allowed_names.add(spec.name)
+        allowed_tool_names.add(spec.tool_name)
+
+    all_schemas = kctx.registry.export_schemas(fmt=fmt, prefix=prefix)
+    if is_root:
+        return all_schemas
+
+    filtered: list[dict[str, Any]] = []
+    for item in all_schemas:
+        if fmt == "raw":
+            if item.get("name") in allowed_names:
+                filtered.append(item)
+        elif fmt == "openai":
+            fn = item.get("function")
+            if isinstance(fn, dict) and fn.get("name") in allowed_tool_names:
+                filtered.append(item)
+        else:
+            if item.get("name") in allowed_tool_names:
+                filtered.append(item)
+    return filtered
 
 
 @click.group(name="tools")
@@ -48,7 +109,29 @@ def tools_schema(fmt: str, prefix: Optional[str]) -> None:
 
     try:
         schemas: list[dict]
-        if not state.standalone:
+        if state.in_shell:
+            principal, shell_kctx = _get_shell_context(state)
+            if shell_kctx is not None:
+                schemas = _export_filtered_shell_schemas(
+                    shell_kctx,
+                    fmt=fmt.lower(),
+                    prefix=prefix,
+                    principal=principal,
+                    agent_id=state.agent_id,
+                )
+            else:
+                kctx = build_kernel(cfg, enable_browser=False)
+                try:
+                    schemas = _export_filtered_shell_schemas(
+                        kctx,
+                        fmt=fmt.lower(),
+                        prefix=prefix,
+                        principal=principal,
+                        agent_id=state.agent_id,
+                    )
+                finally:
+                    _close_kernel(kctx)
+        elif not state.standalone:
             client = DaemonClient(cfg, token=state.token)
             if client.is_running():
                 schemas = client.get_tools(fmt=fmt.lower(), prefix=prefix)
@@ -92,6 +175,32 @@ def tools_call(tool_name: str, args_json: Optional[str], stdin: bool) -> None:
             click.echo(f"Error: {exc.message}", err=True)
             return
         raise
+
+    if state.in_shell:
+        _, shell_kctx = _get_shell_context(state)
+        spec = None
+        if shell_kctx is not None:
+            spec = shell_kctx.registry.get_by_tool_name(tool_name) or shell_kctx.registry.get(tool_name)
+        else:
+            kctx = build_kernel(cfg, enable_browser=False)
+            try:
+                spec = kctx.registry.get_by_tool_name(tool_name) or kctx.registry.get(tool_name)
+            finally:
+                _close_kernel(kctx)
+        if spec is None:
+            exc = NotFoundError(
+                f"Unknown tool '{tool_name}'",
+                details={"tool_name": tool_name},
+            )
+            emit_result(ctx, _error_result(tool_name, state.agent_id, exc))
+            return
+        invoke_command(
+            ctx,
+            spec.name,
+            parsed_args,
+            requires_daemon=bool(spec.requires_daemon),
+        )
+        return
 
     result: CommandResult
     try:

@@ -17,13 +17,21 @@ function getActiveAgent(ctx) {
 }
 
 async function callRpc(ctx, command, args = {}, opts = {}) {
-  const agentId = opts.agent_id || getActiveAgent(ctx);
+  const agentId = opts.agent_id || opts.agentId || getActiveAgent(ctx);
+  const dryRun = Boolean(opts.dry_run || opts.dryRun);
   let res;
 
   if (ctx && typeof ctx.rpc === 'function') {
-    res = await ctx.rpc(command, args, { agent_id: agentId, ...opts });
+    res = await ctx.rpc(command, args, { agentId, agent_id: agentId, dryRun, ...opts });
   } else if (ctx && ctx.api && typeof ctx.api.rpc === 'function') {
-    res = await ctx.api.rpc(command, args, { agent_id: agentId, ...opts });
+    res = await ctx.api.rpc(command, args, { agent_id: agentId, dry_run: dryRun, ...opts });
+  } else if (ctx && typeof ctx.apiPost === 'function') {
+    res = await ctx.apiPost('/v1/rpc', {
+      command,
+      args,
+      agent_id: agentId,
+      dry_run: dryRun,
+    });
   } else {
     const resp = await fetch('/v1/rpc', {
       method: 'POST',
@@ -33,9 +41,17 @@ async function callRpc(ctx, command, args = {}, opts = {}) {
         command,
         args,
         agent_id: agentId,
-        dry_run: Boolean(opts.dry_run),
+        dry_run: dryRun,
       }),
     });
+    if (resp.status === 401) {
+      try {
+        await ctx?.refreshBootstrap?.();
+      } catch {
+        // ignore
+      }
+      throw new Error('Authentication required (HTTP 401)');
+    }
     if (!resp.ok) {
       const text = await resp.text().catch(() => resp.statusText);
       throw new Error(`HTTP ${resp.status}: ${text}`);
@@ -112,6 +128,7 @@ function previewArgs(args) {
 }
 
 export async function renderView(container, ctx) {
+  let destroyed = false;
   let es = null;
   let paused = false;
   let pausedBufferCount = 0;
@@ -571,11 +588,45 @@ export async function renderView(container, ctx) {
       attachTopicListener(currentTopic);
     }
 
-    es.onerror = () => {
-      if (es && es.readyState === EventSource.CLOSED) {
-        setSsePill('offline', 'CLOSED');
-      } else {
-        setSsePill('warn', 'RECONNECTING');
+    let authCheckInFlight = false;
+    const currentEs = es;
+    es.onerror = async () => {
+      if (destroyed || !currentEs) return;
+      const wasClosed = currentEs.readyState === EventSource.CLOSED;
+      setSsePill(wasClosed ? 'offline' : 'warn', wasClosed ? 'CLOSED' : 'RECONNECTING');
+      if (authCheckInFlight) return;
+      authCheckInFlight = true;
+      try {
+        const probe = await fetch('/v1/auth/session', {
+          method: 'GET',
+          credentials: 'same-origin',
+          headers: { Accept: 'application/json' },
+        });
+        let unauthenticated = probe.status === 401;
+        if (!unauthenticated && probe.ok) {
+          const data = await probe.json().catch(() => null);
+          if (data && data.authenticated === false) {
+            unauthenticated = true;
+          }
+        }
+        if (unauthenticated) {
+          currentEs.close();
+          if (es === currentEs) {
+            es = null;
+          }
+          if (!destroyed) {
+            setSsePill('offline', 'AUTH REQUIRED');
+          }
+          try {
+            await ctx?.refreshBootstrap?.();
+          } catch {
+            // refreshBootstrap handles opening auth modal
+          }
+        }
+      } catch {
+        // Network error — allow EventSource default reconnect
+      } finally {
+        authCheckInFlight = false;
       }
     };
   }
@@ -639,6 +690,7 @@ export async function renderView(container, ctx) {
 
   // Cleanup function called by app.js when navigating away
   return () => {
+    destroyed = true;
     if (es) {
       es.close();
       es = null;

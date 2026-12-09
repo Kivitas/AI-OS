@@ -164,19 +164,6 @@ def onboard_cmd(
     click.echo('  - Run an autonomous goal:    aios run "Hello AIOS!"')
 
 
-@click.command(name="backup")
-@click.argument("output_path", type=click.Path())
-@click.option("--passphrase", type=str, help="Passphrase for encrypting the backup archive.")
-@global_options
-def backup_cmd(output_path: str, passphrase: Optional[str]) -> None:
-    """Create an encrypted backup of AIOS home & state."""
-    if not passphrase:
-        passphrase = click.prompt("Enter encryption passphrase for backup", hide_input=True, confirmation_prompt=True)
-
-    ctx = click.get_current_context()
-    invoke_command(ctx, "security.backup", {"output_path": output_path, "passphrase": passphrase})
-
-
 @click.command(name="restore")
 @click.argument("backup_path", type=click.Path(exists=True))
 @click.option("--target-home", type=click.Path(), help="Target AIOS home directory.")
@@ -194,13 +181,16 @@ def restore_cmd(backup_path: str, target_home: Optional[str], passphrase: Option
             return
 
     ctx = click.get_current_context()
-    resolved_target = target_home or str(AIOSConfig.from_env().home_dir)
+    state = ctx.ensure_object(CLIState)
+    home_arg = target_home or state.home
+    resolved_target = str(AIOSConfig.from_env(home_arg).home_dir)
     invoke_command(ctx, "security.restore", {
         "backup_path": backup_path,
         "target_home_dir": resolved_target,
         "passphrase": passphrase,
         "force": force,
     })
+
 
 
 @click.command(name="service-file")

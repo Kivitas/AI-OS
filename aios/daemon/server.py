@@ -52,6 +52,8 @@ from aios.daemon.pty_ws import (
     _is_valid_container_ref,
     register_pty_routes,
 )
+from aios.daemon.routes_box_files import register_box_file_routes
+from aios.daemon.routes_chat import register_chat_routes
 from aios.daemon.routes_observability import (
     _authorize_observability_request,
     register_observability_routes,
@@ -80,6 +82,7 @@ from aios.daemon.schemas import (
 from aios.kernel.context import KernelContext, build_kernel
 from aios.kernel.dispatcher import CommandDispatcher
 from aios.kernel.tracing import render_prometheus_metrics
+from aios.runtime.chat_threads import ChatThreadStore
 
 
 def _is_unix_socket_alive(socket_path: Path) -> bool:
@@ -261,17 +264,40 @@ def create_app(
                 shared_state["started_monotonic"] = started_monotonic
             owns_ctx = True
 
-        worker_task: Optional[asyncio.Task[None]] = None
-        if owns_ctx or (shared_state is not None and "worker_task" not in shared_state):
-            kctx_init: KernelContext = app.state.ctx
+        kctx_init: KernelContext = app.state.ctx
+        if shared_state is not None:
+            if "librarian_scheduler" not in shared_state and getattr(kctx_init, "librarian", None) is not None:
+                shared_state.setdefault(
+                    "librarian_scheduler",
+                    LibrarianScheduler(
+                        kctx_init.librarian,
+                        interval_s=resolve_librarian_interval(),
+                    ),
+                )
+            if "chat_threads" not in shared_state:
+                existing_ct = getattr(kctx_init, "chat_threads", None)
+                shared_state.setdefault(
+                    "chat_threads",
+                    existing_ct if isinstance(existing_ct, ChatThreadStore) else ChatThreadStore(kctx_init.store),
+                )
+            app.state.librarian_scheduler = shared_state.get("librarian_scheduler")
+            app.state.chat_threads = shared_state.get("chat_threads")
+        else:
             if getattr(app.state, "librarian_scheduler", None) is None and getattr(kctx_init, "librarian", None) is not None:
-                _init_sched = LibrarianScheduler(
+                app.state.librarian_scheduler = LibrarianScheduler(
                     kctx_init.librarian,
                     interval_s=resolve_librarian_interval(),
                 )
-                app.state.librarian_scheduler = _init_sched
-                if shared_state is not None:
-                    shared_state["librarian_scheduler"] = _init_sched
+            elif not hasattr(app.state, "librarian_scheduler"):
+                app.state.librarian_scheduler = None
+            if getattr(app.state, "chat_threads", None) is None:
+                existing_ct = getattr(kctx_init, "chat_threads", None)
+                app.state.chat_threads = (
+                    existing_ct if isinstance(existing_ct, ChatThreadStore) else ChatThreadStore(kctx_init.store)
+                )
+
+        worker_task: Optional[asyncio.Task[None]] = None
+        if owns_ctx or (shared_state is not None and "worker_task" not in shared_state):
 
             async def _background_worker() -> None:
                 stop_ev: asyncio.Event = app.state.stop_event
@@ -301,6 +327,8 @@ def create_app(
                         if lib_sched is None and getattr(kctx, "librarian", None) is not None:
                             lib_sched = LibrarianScheduler(kctx.librarian, interval_s=resolve_librarian_interval())
                             app.state.librarian_scheduler = lib_sched
+                            if shared_state is not None:
+                                shared_state["librarian_scheduler"] = lib_sched
                         if lib_sched is not None and lib_sched.due():
                             await asyncio.to_thread(lib_sched.run_once)
                     except asyncio.CancelledError:
@@ -322,9 +350,6 @@ def create_app(
             if worker_task is not None:
                 if app.state.stop_event is not None:
                     app.state.stop_event.set()
-                _lib_sched = getattr(app.state, "librarian_scheduler", None)
-                if _lib_sched is not None:
-                    await asyncio.to_thread(_lib_sched.stop)
                 worker_task.cancel()
                 try:
                     await worker_task
@@ -333,6 +358,13 @@ def create_app(
                 except Exception:
                     pass
             if owns_ctx:
+                _lib_sched = (
+                    shared_state.get("librarian_scheduler")
+                    if shared_state is not None
+                    else getattr(app.state, "librarian_scheduler", None)
+                )
+                if _lib_sched is not None:
+                    await asyncio.to_thread(_lib_sched.stop)
                 await _close_kernel_context(app.state.ctx)
 
 
@@ -466,7 +498,7 @@ def create_app(
         dispatcher: CommandDispatcher = request.app.state.dispatcher
 
         raw_body: Any = {}
-        body_bytes = await request.body()
+        body_bytes = await _read_request_body_capped(request, _WEBHOOK_MAX_BODY_BYTES)
         if body_bytes.strip():
             try:
                 raw_body = json.loads(body_bytes.decode("utf-8"))
@@ -562,6 +594,8 @@ def create_app(
     register_openai_routes(app)
     register_observability_routes(app)
     register_webhook_routes(app)
+    register_chat_routes(app)
+    register_box_file_routes(app)
     register_auth_routes(app)
     register_settings_and_ui_routes(app)
     register_pty_routes(app)

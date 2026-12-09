@@ -87,6 +87,55 @@ def register_webhook_routes(app: FastAPI) -> None:
             request, principal, "brain.obsidian.status", "brain.read", {}
         )
 
+    @app.get("/v1/brain/librarian/activity")
+    async def brain_librarian_activity_endpoint(
+        request: Request,
+        space: Optional[str] = Query(default=None),
+        limit: int = Query(default=30, ge=1, le=200),
+        principal: dict[str, Any] = Depends(require_principal),
+    ) -> dict[str, Any]:
+        args: dict[str, Any] = {"limit": limit}
+        if space is not None:
+            args["space"] = space
+        return await _dispatch_read_as_principal(
+            request, principal, "brain.librarian.activity", "brain.read", args
+        )
+
+    @app.post("/v1/brain/librarian/undo")
+    async def brain_librarian_undo_endpoint(
+        request: Request,
+        principal: dict[str, Any] = Depends(require_principal),
+    ) -> dict[str, Any]:
+        if not _is_scope_allowed(principal, "brain.librarian.undo", "brain.write"):
+            raise HTTPException(
+                status_code=403,
+                detail="Token scope does not allow brain.write",
+            )
+        raw_body = await _read_request_body_capped(request, _WEBHOOK_MAX_BODY_BYTES)
+        if not raw_body.strip():
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+
+        raw_node_id = payload.get("node_id")
+        if not isinstance(raw_node_id, str) or not raw_node_id.strip():
+            raise HTTPException(status_code=400, detail="node_id must be a non-empty string")
+
+        args: dict[str, Any] = {"node_id": raw_node_id.strip()}
+        if "space" in payload and payload["space"] is not None:
+            raw_space = payload["space"]
+            if not isinstance(raw_space, str):
+                raise HTTPException(status_code=400, detail="space must be a string")
+            if raw_space.strip():
+                args["space"] = raw_space.strip()
+        return await _dispatch_read_as_principal(
+            request, principal, "brain.librarian.undo", "brain.write", args
+        )
+
     @app.get("/v1/apps")
     async def list_apps_endpoint(
         request: Request,
@@ -428,7 +477,7 @@ def register_webhook_routes(app: FastAPI) -> None:
     ) -> Response:
         ctx: KernelContext = request.app.state.ctx
         dispatcher: CommandDispatcher = request.app.state.dispatcher
-        body_bytes = await request.body()
+        body_bytes = await _read_request_body_capped(request, _WEBHOOK_MAX_BODY_BYTES)
         if not body_bytes.strip():
             return JSONResponse(_jsonrpc_error(None, -32700, "Parse error: empty body"), status_code=400)
         try:
@@ -442,55 +491,153 @@ def register_webhook_routes(app: FastAPI) -> None:
         scopes = principal.get("scopes") or []
         can_impersonate = is_root or ("agent.impersonate" in scopes)
 
+        def _mcp_resource_capability(uri: str) -> tuple[str, str]:
+            if uri == "aios://agents":
+                return ("agent.read", "agent.read")
+            if uri == "aios://wallet/accounts":
+                return ("wallet.read", "wallet.read")
+            if uri == "aios://events/recent":
+                return ("bus.read", "bus.read")
+            if uri.startswith("aios://memory/"):
+                return ("memory.read", "memory.read")
+            if uri == "aios://status":
+                return ("system.status", "system.read")
+            return ("system.read", "system.read")
+
         async def _dispatch_mcp_item(item: Any) -> Optional[dict[str, Any]]:
-            if isinstance(item, dict) and item.get("method") == "tools/call":
+            if isinstance(item, dict):
+                method = item.get("method")
                 params = item.get("params")
                 req_id = item.get("id")
                 is_notif = "id" not in item or req_id is None
-                if isinstance(params, dict) and "agent_id" in params and params["agent_id"] not in (None, ""):
-                    req_agent = str(params["agent_id"])
-                    if not can_impersonate and req_agent != principal_agent:
-                        if is_notif:
-                            return None
-                        return _jsonrpc_error(
-                            req_id,
-                            -32001,
-                            "Agent token cannot impersonate another agent",
-                            data={"authenticated_agent": principal_agent, "requested_agent": req_agent},
-                        )
-                if isinstance(params, dict) and isinstance(params.get("name"), str) and params["name"]:
-                    tname = params["name"]
-                    spec = ctx.registry.get_by_tool_name(tname) or ctx.registry.get(tname)
-                    if spec is not None and not _is_scope_allowed(principal, spec.name, spec.required_capability):
-                        if is_notif:
-                            return None
-                        eff_agent = (
-                            str(params["agent_id"]).strip()
-                            if (can_impersonate and isinstance(params.get("agent_id"), str) and params["agent_id"].strip())
-                            else principal_agent
-                        )
-                        denied_payload = _principal_denied_result(
-                            command=spec.name,
-                            requested_agent_id=eff_agent,
-                            trace_id=None,
-                            message=f"Token scope does not allow command '{spec.name}'",
-                            details={
-                                "authenticated_agent": principal_agent,
-                                "command": spec.name,
-                                "tool_name": tname,
-                                "required_capability": spec.required_capability,
-                                "scopes": scopes,
-                            },
-                        )
-                        from aios.mcp.server import _jsonrpc_result
 
-                        return _jsonrpc_result(
-                            req_id,
-                            {
-                                "content": [{"type": "text", "text": json.dumps(denied_payload, default=str)}],
-                                "isError": True,
-                            },
-                        )
+                if method == "tools/call":
+                    if isinstance(params, dict) and "agent_id" in params and params["agent_id"] not in (None, ""):
+                        req_agent = str(params["agent_id"])
+                        if not can_impersonate and req_agent != principal_agent:
+                            if is_notif:
+                                return None
+                            return _jsonrpc_error(
+                                req_id,
+                                -32001,
+                                "Agent token cannot impersonate another agent",
+                                data={"authenticated_agent": principal_agent, "requested_agent": req_agent},
+                            )
+                    if isinstance(params, dict) and isinstance(params.get("name"), str) and params["name"]:
+                        tname = params["name"]
+                        spec = ctx.registry.get_by_tool_name(tname) or ctx.registry.get(tname)
+                        if spec is not None and not _is_scope_allowed(principal, spec.name, spec.required_capability):
+                            if is_notif:
+                                return None
+                            eff_agent = (
+                                str(params["agent_id"]).strip()
+                                if (can_impersonate and isinstance(params.get("agent_id"), str) and params["agent_id"].strip())
+                                else principal_agent
+                            )
+                            denied_payload = _principal_denied_result(
+                                command=spec.name,
+                                requested_agent_id=eff_agent,
+                                trace_id=None,
+                                message=f"Token scope does not allow command '{spec.name}'",
+                                details={
+                                    "authenticated_agent": principal_agent,
+                                    "command": spec.name,
+                                    "tool_name": tname,
+                                    "required_capability": spec.required_capability,
+                                    "scopes": scopes,
+                                },
+                            )
+                            from aios.mcp.server import _jsonrpc_result
+
+                            return _jsonrpc_result(
+                                req_id,
+                                {
+                                    "content": [{"type": "text", "text": json.dumps(denied_payload, default=str)}],
+                                    "isError": True,
+                                },
+                            )
+
+                elif method == "resources/read":
+                    if isinstance(params, dict) and isinstance(params.get("uri"), str) and params["uri"]:
+                        uri = params["uri"]
+                        res_cmd, req_cap = _mcp_resource_capability(uri)
+                        if not _is_scope_allowed(principal, res_cmd, req_cap):
+                            if is_notif:
+                                return None
+                            return _jsonrpc_error(
+                                req_id,
+                                -32001,
+                                f"Token scope does not allow resource '{uri}'",
+                                data={
+                                    "authenticated_agent": principal_agent,
+                                    "uri": uri,
+                                    "required_capability": req_cap,
+                                    "scopes": scopes,
+                                },
+                            )
+                        if not is_root:
+                            try:
+                                ctx.policy.authorize(principal_agent, req_cap, resource=uri)
+                            except PolicyDeniedError as exc:
+                                if is_notif:
+                                    return None
+                                return _jsonrpc_error(req_id, -32001, exc.message, data=exc.details)
+
+                elif method == "tools/list" and not is_root:
+                    if not scopes:
+                        return None if is_notif else _jsonrpc_error(req_id, -32001, "Token has no permitted scopes")
+                    resp = await mcp_server._handle_single_async(
+                        item,
+                        agent_id=principal_agent,
+                        via="mcp_http",
+                        allow_agent_override=can_impersonate,
+                    )
+                    if resp is not None and isinstance(resp.get("result"), dict):
+                        tools_list = resp["result"].get("tools")
+                        if isinstance(tools_list, list):
+                            filtered_tools = []
+                            for tool in tools_list:
+                                tname = str(tool.get("name") or "") if isinstance(tool, dict) else ""
+                                spec = ctx.registry.get_by_tool_name(tname) or ctx.registry.get(tname)
+                                if spec is None or _is_scope_allowed(principal, spec.name, spec.required_capability):
+                                    filtered_tools.append(tool)
+                            resp["result"]["tools"] = filtered_tools
+                    return resp
+
+                elif method == "resources/list" and not is_root:
+                    if not scopes:
+                        return None if is_notif else _jsonrpc_error(req_id, -32001, "Token has no permitted scopes")
+                    resp = await mcp_server._handle_single_async(
+                        item,
+                        agent_id=principal_agent,
+                        via="mcp_http",
+                        allow_agent_override=can_impersonate,
+                    )
+                    if resp is not None and isinstance(resp.get("result"), dict):
+                        res_list = resp["result"].get("resources")
+                        if isinstance(res_list, list):
+                            resp["result"]["resources"] = [
+                                r
+                                for r in res_list
+                                if isinstance(r, dict)
+                                and _is_scope_allowed(principal, *_mcp_resource_capability(str(r.get("uri") or "")))
+                            ]
+                        tpl_list = resp["result"].get("resourceTemplates")
+                        if isinstance(tpl_list, list):
+                            filtered_tpls = []
+                            for tpl in tpl_list:
+                                if not isinstance(tpl, dict):
+                                    continue
+                                uri_tpl = str(tpl.get("uriTemplate") or "")
+                                if uri_tpl.startswith("aios://memory/"):
+                                    if _is_scope_allowed(principal, "memory.read", "memory.read"):
+                                        filtered_tpls.append(tpl)
+                                else:
+                                    if _is_scope_allowed(principal, "system.read", "system.read"):
+                                        filtered_tpls.append(tpl)
+                            resp["result"]["resourceTemplates"] = filtered_tpls
+                    return resp
+
             return await mcp_server._handle_single_async(
                 item,
                 agent_id=principal_agent,
@@ -500,7 +647,12 @@ def register_webhook_routes(app: FastAPI) -> None:
 
         if isinstance(payload, list):
             if not payload:
-                return JSONResponse(_jsonrpc_error(None, -32600, "Invalid Request: empty batch"))
+                return JSONResponse(_jsonrpc_error(None, -32600, "Invalid Request: empty batch"), status_code=400)
+            if len(payload) > 50:
+                return JSONResponse(
+                    _jsonrpc_error(None, -32600, "Invalid Request: batch size exceeds maximum of 50"),
+                    status_code=400,
+                )
             responses: list[dict[str, Any]] = []
             for item in payload:
                 resp = await _dispatch_mcp_item(item)

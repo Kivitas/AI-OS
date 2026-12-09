@@ -397,10 +397,13 @@ class TestP6BDaemonAndCostsUI(unittest.TestCase):
 
                 page.goto(auth_url, wait_until="networkidle", timeout=20000)
 
-                # Click Costs nav item
-                costs_nav = page.locator('#nav-rail a[data-view="costs"]')
-                costs_nav.wait_for(state="visible", timeout=10000)
-                costs_nav.click()
+                # Navigate via System workspace -> Costs sub-tab
+                system_nav = page.locator('#nav-rail .nav-item[data-workspace="system"]')
+                system_nav.wait_for(state="visible", timeout=10000)
+                system_nav.click()
+                costs_tab = page.locator('#workspace-subtabs [data-view="costs"]')
+                costs_tab.wait_for(state="visible", timeout=10000)
+                costs_tab.click()
 
                 # Verify KPI cards render real totals from /v1/costs & /v1/metrics/prometheus
                 page.locator("#costs-kpis .kpi-card").first.wait_for(state="visible", timeout=10000)

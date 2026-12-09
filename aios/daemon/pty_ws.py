@@ -1,8 +1,12 @@
+# Copyright (c) 2026 kivitas
+# SPDX-License-Identifier: MIT
+
 """Interactive PTY terminal over authenticated WebSocket."""
 
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import fcntl
 import json
@@ -15,6 +19,7 @@ import struct
 import subprocess
 import tempfile
 import termios
+from collections import deque
 from pathlib import Path
 from typing import Any, Optional
 
@@ -30,6 +35,10 @@ from aios.kernel.context import KernelContext
 
 _PTY_MAX_CONCURRENT_SESSIONS = 8
 _PTY_MAX_FRAME_BYTES = 64 * 1024  # 64 KiB
+_PTY_HIGH_WATER_CHUNKS = 256
+_PTY_LOW_WATER_CHUNKS = 64
+_PTY_HIGH_WATER_BYTES = 1024 * 1024  # 1 MiB
+_PTY_LOW_WATER_BYTES = 256 * 1024  # 256 KiB
 _PTY_CONTAINER_REF_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
 
 
@@ -157,16 +166,42 @@ async def _handle_pty_websocket(websocket: WebSocket, box_id: Optional[str] = No
             cmd = [runtime_bin, "exec", "-it", str(container_ref), "/bin/sh"]
             cwd = tempfile.gettempdir()
             pty_home = cwd
-        elif isolation_level == "local" or backend == "local":
-            ws_dir = meta.get("workspace_dir") or box_info.get("workspace_dir")
-            if not ws_dir or not os.path.isdir(str(ws_dir)):
+        elif isolation_level in ("local", "weak_local") or backend == "local":
+            workspace_dir = (
+                meta.get("workspace_dir")
+                or meta.get("work_dir")
+                or box_info.get("workspace_dir")
+                or box_info.get("work_dir")
+            )
+            if not isinstance(workspace_dir, str) or not workspace_dir.strip() or "\x00" in workspace_dir:
+                await websocket.close(
+                    code=4409,
+                    reason="Local box workspace_dir is missing or invalid",
+                )
+                return
+            ws_path = Path(workspace_dir)
+            if (
+                not ws_path.is_absolute()
+                or ".." in ws_path.parts
+                or ws_path.is_symlink()
+                or not ws_path.exists()
+                or not ws_path.is_dir()
+            ):
+                await websocket.close(
+                    code=4409,
+                    reason="Local box workspace_dir is missing or invalid",
+                )
+                return
+            resolved_ws = ws_path.resolve()
+            home_resolved = Path(websocket.app.state.config.home_dir).resolve()
+            if not resolved_ws.is_dir() or resolved_ws == home_resolved or resolved_ws == Path("/"):
                 await websocket.close(
                     code=4409,
                     reason="Local box workspace_dir is missing or invalid",
                 )
                 return
             mode = "local"
-            cwd = str(ws_dir)
+            cwd = str(resolved_ws)
             pty_home = cwd
             shell_bin = shutil.which("sh") or "/bin/sh"
             cmd = [shell_bin, "-i"]
@@ -194,8 +229,12 @@ async def _handle_pty_websocket(websocket: WebSocket, box_id: Optional[str] = No
     slave_fd = -1
     proc: Optional[subprocess.Popen[bytes]] = None
     loop = asyncio.get_running_loop()
-    out_queue: asyncio.Queue[Optional[str]] = asyncio.Queue(maxsize=256)
-    reader_added = False
+    out_buffer: deque[tuple[str, int]] = deque()
+    buffered_bytes = 0
+    eof_reached = False
+    data_event = asyncio.Event()
+    reader_active = False
+    utf8_decoder = codecs.getincrementaldecoder("utf-8")("replace")
 
     def _set_winsize(rows: int, cols: int) -> None:
         if master_fd < 0:
@@ -248,7 +287,21 @@ async def _handle_pty_websocket(websocket: WebSocket, box_id: Optional[str] = No
 
         os.set_blocking(master_fd, False)
 
+        def _pause_reader() -> None:
+            nonlocal reader_active
+            if reader_active and master_fd >= 0:
+                with contextlib.suppress(Exception):
+                    loop.remove_reader(master_fd)
+                reader_active = False
+
+        def _resume_reader() -> None:
+            nonlocal reader_active
+            if not reader_active and not eof_reached and master_fd >= 0:
+                loop.add_reader(master_fd, _on_pty_readable)
+                reader_active = True
+
         def _on_pty_readable() -> None:
+            nonlocal buffered_bytes, eof_reached
             try:
                 data = os.read(master_fd, 4096)
             except BlockingIOError:
@@ -256,23 +309,25 @@ async def _handle_pty_websocket(websocket: WebSocket, box_id: Optional[str] = No
             except OSError:
                 data = b""
             if not data:
-                try:
-                    loop.remove_reader(master_fd)
-                except Exception:
-                    pass
-                try:
-                    out_queue.put_nowait(None)
-                except asyncio.QueueFull:
-                    pass
+                tail = utf8_decoder.decode(b"", final=True)
+                if tail:
+                    tail_bytes = len(tail.encode("utf-8", errors="replace"))
+                    out_buffer.append((tail, tail_bytes))
+                    buffered_bytes += tail_bytes
+                eof_reached = True
+                _pause_reader()
+                data_event.set()
                 return
-            text = data.decode("utf-8", errors="replace")
-            try:
-                out_queue.put_nowait(text)
-            except asyncio.QueueFull:
-                pass
+            text = utf8_decoder.decode(data, final=False)
+            if text:
+                chunk_bytes = len(data)
+                out_buffer.append((text, chunk_bytes))
+                buffered_bytes += chunk_bytes
+                data_event.set()
+            if len(out_buffer) >= _PTY_HIGH_WATER_CHUNKS or buffered_bytes >= _PTY_HIGH_WATER_BYTES:
+                _pause_reader()
 
-        loop.add_reader(master_fd, _on_pty_readable)
-        reader_added = True
+        _resume_reader()
 
         await websocket.send_json(
             {
@@ -285,12 +340,29 @@ async def _handle_pty_websocket(websocket: WebSocket, box_id: Optional[str] = No
         )
 
         async def _sender() -> None:
+            nonlocal buffered_bytes
             while True:
-                chunk = await out_queue.get()
-                if chunk is None:
-                    break
+                if not out_buffer:
+                    if eof_reached:
+                        break
+                    data_event.clear()
+                    if not out_buffer and not eof_reached:
+                        await data_event.wait()
+                    continue
+                chunk, chunk_bytes = out_buffer.popleft()
+                buffered_bytes = max(0, buffered_bytes - chunk_bytes)
+                if (
+                    not reader_active
+                    and not eof_reached
+                    and len(out_buffer) <= _PTY_LOW_WATER_CHUNKS
+                    and buffered_bytes <= _PTY_LOW_WATER_BYTES
+                ):
+                    _resume_reader()
                 await websocket.send_json({"type": "output", "data": chunk})
             rc = proc.poll() if proc is not None else 0
+            if proc is not None and rc is None:
+                with contextlib.suppress(Exception):
+                    rc = await asyncio.to_thread(proc.wait, 0.2)
             try:
                 await websocket.send_json({"type": "exit", "exit_code": rc if rc is not None else 0})
             except Exception:
@@ -344,9 +416,10 @@ async def _handle_pty_websocket(websocket: WebSocket, box_id: Optional[str] = No
                 task.result()
     finally:
         pty_counter["active"] = max(0, pty_counter["active"] - 1)
-        if reader_added and master_fd >= 0:
+        if reader_active and master_fd >= 0:
             with contextlib.suppress(Exception):
                 loop.remove_reader(master_fd)
+            reader_active = False
         if slave_fd >= 0:
             with contextlib.suppress(OSError):
                 os.close(slave_fd)

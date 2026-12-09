@@ -40,6 +40,28 @@ _SHELL_EXEC_HOOK: contextvars.ContextVar[Optional[Callable[..., CommandResult]]]
     "_aios_shell_exec_hook",
     default=None,
 )
+_SHELL_PRINCIPAL: contextvars.ContextVar[Optional[dict[str, Any]]] = contextvars.ContextVar(
+    "_aios_shell_principal",
+    default=None,
+)
+_SHELL_KERNEL_CTX: contextvars.ContextVar[Optional[KernelContext]] = contextvars.ContextVar(
+    "_aios_shell_kernel_ctx",
+    default=None,
+)
+_SHELL_DENIED_COMMANDS: frozenset[str] = frozenset(
+    {
+        "daemon",
+        "shell",
+        "ui",
+        "mcp",
+        "onboard",
+        "restore",
+        "service-file",
+        "completion",
+        "backup",
+        "up",
+    }
+)
 _SHELL_HOOK_INSTALLED = False
 _SHELL_HOOK_INSTALL_LOCK = threading.Lock()
 _SHELL_STDIO_LOCK = threading.Lock()
@@ -438,6 +460,15 @@ def register_settings_and_ui_routes(app: FastAPI) -> None:
                     state.agent_id,
                     explicit_in_payload=explicit_agent,
                 )
+                if deny_msg is None and eff_agent_id is not None and not principal.get("is_root") and eff_agent_id != principal_agent:
+                    try:
+                        ctx.policy.authorize(
+                            principal_agent,
+                            "agent.impersonate",
+                            resource=f"agent:{eff_agent_id}",
+                        )
+                    except PolicyDeniedError as exc:
+                        deny_msg = exc.message
                 if deny_msg is not None or eff_agent_id is None:
                     denied = CommandResult.model_validate(
                         _principal_denied_result(
@@ -494,26 +525,103 @@ def register_settings_and_ui_routes(app: FastAPI) -> None:
                 home=str(request.app.state.config.home_dir),
                 in_shell=True,
             )
+            setattr(session_state, "shell_principal", principal)
             dsl = ShellDSL(ShellEnv(vars=dict(body.vars or {})))
+
+            def _check_impersonate(target_agent: str) -> Optional[str]:
+                if principal.get("is_root") or target_agent == principal_agent:
+                    return None
+                _, deny_msg = _resolve_request_agent_id(
+                    principal,
+                    target_agent,
+                    explicit_in_payload=True,
+                )
+                if deny_msg is not None:
+                    return deny_msg
+                try:
+                    ctx.policy.authorize(
+                        principal_agent,
+                        "agent.impersonate",
+                        resource=f"agent:{target_agent}",
+                    )
+                except PolicyDeniedError as exc:
+                    return exc.message
+                return None
 
             def _command_runner(tokens: list[str], stdin_text: Optional[str]) -> tuple[bool, int, str]:
                 if not tokens:
                     return True, 0, ""
-                head = tokens[0].lower()
-                if head == "aios" and len(tokens) > 1:
-                    head = tokens[1].lower()
-                if head in {"daemon", "shell", "ui", "mcp"}:
-                    click.echo(f"Error: command '{head}' is not permitted in daemon shell", err=True)
-                    return True, int(ExitCode.ERR_POLICY_DENIED), ""
-                if head == "use" and len(tokens) == 2:
-                    target_agent = tokens[1].strip()
-                    _, deny_msg = _resolve_request_agent_id(
-                        principal,
-                        target_agent,
-                        explicit_in_payload=(target_agent != principal_agent),
+                scan = tokens[1:] if tokens[0].lower() == "aios" and len(tokens) > 1 else list(tokens)
+                if not scan:
+                    return True, 0, ""
+
+                # Validate forbidden options and locate the subcommand head token.
+                head: Optional[str] = None
+                idx = 0
+                while idx < len(scan):
+                    tok = scan[idx]
+                    if tok == "--":
+                        if head is None and idx + 1 < len(scan):
+                            head = scan[idx + 1].lower()
+                        break
+                    if (
+                        tok == "--standalone"
+                        or tok.startswith("--standalone=")
+                        or tok == "--home"
+                        or tok.startswith("--home=")
+                        or tok == "--token"
+                        or tok.startswith("--token=")
+                    ):
+                        click.echo(
+                            f"Error: ERR_POLICY_DENIED: option '{tok.split('=', 1)[0]}' is not permitted in daemon shell",
+                            err=True,
+                        )
+                        return True, int(ExitCode.ERR_POLICY_DENIED), ""
+                    if tok in ("-a", "--agent"):
+                        target_agent = scan[idx + 1].strip() if idx + 1 < len(scan) else ""
+                        deny_msg = _check_impersonate(target_agent)
+                        if deny_msg is not None:
+                            click.echo(f"Error: ERR_POLICY_DENIED: {deny_msg}", err=True)
+                            return True, int(ExitCode.ERR_POLICY_DENIED), ""
+                        idx += 2
+                        continue
+                    if tok.startswith("--agent="):
+                        target_agent = tok.split("=", 1)[1].strip()
+                        deny_msg = _check_impersonate(target_agent)
+                        if deny_msg is not None:
+                            click.echo(f"Error: ERR_POLICY_DENIED: {deny_msg}", err=True)
+                            return True, int(ExitCode.ERR_POLICY_DENIED), ""
+                        idx += 1
+                        continue
+                    if tok.startswith("-a") and len(tok) > 2 and not tok.startswith("--"):
+                        target_agent = tok[2:].strip()
+                        deny_msg = _check_impersonate(target_agent)
+                        if deny_msg is not None:
+                            click.echo(f"Error: ERR_POLICY_DENIED: {deny_msg}", err=True)
+                            return True, int(ExitCode.ERR_POLICY_DENIED), ""
+                        idx += 1
+                        continue
+                    if tok == "--idempotency-key":
+                        idx += 2
+                        continue
+                    if tok.startswith("-"):
+                        idx += 1
+                        continue
+                    if head is None:
+                        head = tok.lower()
+                    idx += 1
+
+                if head in _SHELL_DENIED_COMMANDS:
+                    click.echo(
+                        f"Error: ERR_POLICY_DENIED: command '{head}' is not permitted in daemon shell",
+                        err=True,
                     )
+                    return True, int(ExitCode.ERR_POLICY_DENIED), ""
+                if head == "use" and len(scan) == 2:
+                    target_agent = scan[1].strip()
+                    deny_msg = _check_impersonate(target_agent)
                     if deny_msg is not None:
-                        click.echo(f"Error: {deny_msg}", err=True)
+                        click.echo(f"Error: ERR_POLICY_DENIED: {deny_msg}", err=True)
                         return True, int(ExitCode.ERR_POLICY_DENIED), ""
                 return _run_tokens_captured(
                     tokens,
@@ -526,10 +634,14 @@ def register_settings_and_ui_routes(app: FastAPI) -> None:
             err_buf = io.StringIO()
             with _SHELL_STDIO_LOCK:
                 hook_tok = _SHELL_EXEC_HOOK.set(_daemon_shell_invoke)
+                principal_tok = _SHELL_PRINCIPAL.set(principal)
+                kctx_tok = _SHELL_KERNEL_CTX.set(ctx)
                 try:
                     with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
                         _, exit_code = dsl.execute_line(body.line, command_runner=_command_runner)
                 finally:
+                    _SHELL_KERNEL_CTX.reset(kctx_tok)
+                    _SHELL_PRINCIPAL.reset(principal_tok)
                     _SHELL_EXEC_HOOK.reset(hook_tok)
 
             stdout_text = out_buf.getvalue()
@@ -590,22 +702,54 @@ def register_settings_and_ui_routes(app: FastAPI) -> None:
         brain_slice: dict[str, Any]
         if can_brain:
             obsidian_status: dict[str, Any] = {"configured": False, "connected": False}
-            notes_count = _safe_sql_count(ctx, "SELECT COUNT(*) FROM brain_notes")
+            notes_count = _safe_sql_count(ctx, "SELECT COUNT(*) FROM brain_nodes")
             vault_dir = ""
             if brain_obj is not None:
-                vault_dir = str(getattr(brain_obj, "vault_dir", "") or getattr(brain_obj, "root_dir", "") or "")
-                obs_fn = getattr(brain_obj, "obsidian_status", None)
+                vault_obj = getattr(brain_obj, "vault", None)
+                active_root = getattr(vault_obj, "active_root", None) if vault_obj is not None else None
+                vault_dir = str(
+                    active_root
+                    or getattr(brain_obj, "vault_dir", "")
+                    or getattr(brain_obj, "root_dir", "")
+                    or ""
+                )
+            obs_spec = ctx.registry.get("brain.obsidian.status")
+            if obs_spec is not None:
+                try:
+                    raw_obs = dict(obs_spec.handler(req_ctx, obs_spec.args_model()))
+                    connected = bool(raw_obs.get("connected", False))
+                    obsidian_status = {
+                        **raw_obs,
+                        "connected": connected,
+                        "configured": bool(raw_obs.get("configured", connected)),
+                    }
+                except Exception as exc:
+                    obsidian_status = {"configured": False, "connected": False, "error": str(exc)}
+            elif brain_obj is not None:
+                obs_mgr = getattr(brain_obj, "obsidian", None)
+                obs_fn = (
+                    getattr(obs_mgr, "status", None)
+                    if obs_mgr is not None
+                    else getattr(brain_obj, "obsidian_status", None)
+                )
                 if callable(obs_fn):
                     try:
-                        obsidian_status = dict(obs_fn())
+                        raw_obs = dict(obs_fn())
+                        connected = bool(raw_obs.get("connected", False))
+                        if not is_root:
+                            obsidian_status = {
+                                "connected": connected,
+                                "configured": bool(raw_obs.get("configured", connected)),
+                                "mode": raw_obs.get("mode"),
+                            }
+                        else:
+                            obsidian_status = {
+                                **raw_obs,
+                                "connected": connected,
+                                "configured": bool(raw_obs.get("configured", connected)),
+                            }
                     except Exception as exc:
                         obsidian_status = {"configured": False, "connected": False, "error": str(exc)}
-            obs_spec = ctx.registry.get("brain.obsidian.status")
-            if obs_spec is not None and not obsidian_status.get("configured"):
-                try:
-                    obsidian_status = dict(obs_spec.handler(req_ctx, obs_spec.args_model()))
-                except Exception:
-                    pass
             brain_slice = {
                 "available": brain_obj is not None,
                 "notes_count": notes_count,
@@ -650,7 +794,7 @@ def register_settings_and_ui_routes(app: FastAPI) -> None:
         profiles_list: list[dict[str, Any]] = []
         active_profile = ""
         if _can_read_slice("profile.ls", "profile.read", "/v1/settings#security"):
-            active_profile = "balanced"
+            active_profile = "autonomous"
             profiles_spec = ctx.registry.get("profile.ls")
             if profiles_spec is not None:
                 try:

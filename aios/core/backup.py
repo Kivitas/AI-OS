@@ -206,7 +206,7 @@ def _detect_db_schema_version(conn: sqlite3.Connection) -> str:
             return str(row[0]).strip()
 
     # Heuristic inference for legacy v3/v4 databases without explicit schema_version row.
-    if {"boxes", "box_apps"} & tables or "brain_notes" in tables:
+    if {"boxes", "box_apps"} & tables or "brain_nodes" in tables:
         return "4.0"
     if "audit_log" in tables:
         cols = {

@@ -33,6 +33,47 @@ const VIEW_MODULES = {
 
 const DEFAULT_VIEW = 'home';
 
+const WORKSPACES = {
+  chat: [
+    { view: 'home', label: 'Chat' },
+    { view: 'missions', label: 'Missions' },
+    { view: 'tasks', label: 'Tasks' },
+  ],
+  brain: [
+    { view: 'brain', label: 'Knowledge Graph' },
+    { view: 'memory', label: 'Memory & Jobs' },
+  ],
+  boxes: [
+    { view: 'box', label: 'Boxes & Terminal' },
+    { view: 'browser', label: 'Browser' },
+  ],
+  agents: [
+    { view: 'agents', label: 'Agents' },
+    { view: 'harnesses', label: 'Harnesses & Tools' },
+  ],
+  governance: [
+    { view: 'approvals', label: 'Approvals' },
+    { view: 'wallet', label: 'Wallet' },
+  ],
+  system: [
+    { view: 'settings', label: 'Settings' },
+    { view: 'providers', label: 'Providers' },
+    { view: 'costs', label: 'Costs' },
+    { view: 'traces', label: 'Traces & Events' },
+    { view: 'overview', label: 'Overview' },
+  ],
+};
+
+function getWorkspaceForView(viewName) {
+  const normalized = String(viewName || '').toLowerCase();
+  for (const [workspace, tabs] of Object.entries(WORKSPACES)) {
+    if (tabs.some((t) => t.view === normalized)) {
+      return workspace;
+    }
+  }
+  return 'chat';
+}
+
 const state = {
   bootstrap: null,
   agentId: 'root',
@@ -75,8 +116,9 @@ function parseHash(hashStr) {
  * Formats view + params into a hash string.
  */
 function buildHash(viewName, params = {}) {
-  const view = Object.prototype.hasOwnProperty.call(VIEW_MODULES, viewName)
-    ? viewName
+  const normalized = String(viewName || '').toLowerCase();
+  const view = Object.prototype.hasOwnProperty.call(VIEW_MODULES, normalized)
+    ? normalized
     : DEFAULT_VIEW;
   const entries = Object.entries(params || {}).filter(
     ([, v]) => v !== undefined && v !== null && String(v) !== ''
@@ -359,19 +401,48 @@ function setAgentId(id) {
 }
 
 /**
- * Updates active highlight in #nav-rail.
+ * Renders the sub-tab bar for the workspace owning `viewName`.
+ */
+function renderWorkspaceSubtabs(viewName) {
+  const subtabsEl = document.getElementById('workspace-subtabs');
+  if (!subtabsEl) return;
+
+  const wsKey = getWorkspaceForView(viewName);
+  const tabs = WORKSPACES[wsKey] || [];
+  if (tabs.length === 0) {
+    subtabsEl.innerHTML = '';
+    subtabsEl.classList.add('hidden');
+    return;
+  }
+
+  subtabsEl.classList.remove('hidden');
+  subtabsEl.innerHTML = tabs
+    .map((tab) => {
+      const isActive = tab.view === viewName;
+      return `<a href="#${esc(tab.view)}" class="subtab-item${isActive ? ' active' : ''}" role="tab" aria-selected="${isActive ? 'true' : 'false'}" data-view="${esc(tab.view)}">${esc(tab.label)}</a>`;
+    })
+    .join('');
+}
+
+/**
+ * Updates active workspace highlight in #nav-rail and renders #workspace-subtabs.
  */
 function syncNavHighlight(viewName) {
+  const wsKey = getWorkspaceForView(viewName);
   const rail = document.getElementById('nav-rail');
-  if (!rail) return;
-  rail.querySelectorAll('.nav-item').forEach((item) => {
-    const v = item.getAttribute('data-view');
-    if (v === viewName) {
-      item.classList.add('active');
-    } else {
-      item.classList.remove('active');
-    }
-  });
+  if (rail) {
+    rail.querySelectorAll('.nav-item').forEach((item) => {
+      const itemWs = item.getAttribute('data-workspace');
+      const isMatch = itemWs === wsKey;
+      item.classList.toggle('active', isMatch);
+      if (isMatch) {
+        item.setAttribute('aria-current', 'page');
+      } else {
+        item.removeAttribute('aria-current');
+      }
+    });
+  }
+  renderWorkspaceSubtabs(viewName);
 }
 
 /**
@@ -672,15 +743,35 @@ function wireShellEvents() {
     });
   }
 
-  // Nav rail clicks (re-render even if clicking the active nav item)
+  // Nav rail clicks (re-render even if clicking the active workspace nav item)
   if (navRail) {
     navRail.addEventListener('click', (e) => {
       const link = e.target.closest('.nav-item');
+      if (!link) return;
+      const wsKey = link.getAttribute('data-workspace');
+      const view =
+        link.getAttribute('data-view') ||
+        (wsKey && WORKSPACES[wsKey]?.[0]?.view) ||
+        DEFAULT_VIEW;
+      e.preventDefault();
+      closeMobileDrawer();
+      navigate(view, {});
+    });
+  }
+
+  // Workspace sub-tabs clicks
+  const subtabsEl = document.getElementById('workspace-subtabs');
+  if (subtabsEl) {
+    subtabsEl.addEventListener('click', (e) => {
+      const link = e.target.closest('.subtab-item');
       if (!link) return;
       const view = link.getAttribute('data-view');
       if (!view) return;
       e.preventDefault();
       closeMobileDrawer();
+      if (state.view === view && window.location.hash === buildHash(view, {})) {
+        return;
+      }
       navigate(view, {});
     });
   }
@@ -766,6 +857,7 @@ function wireShellEvents() {
  */
 async function initApp() {
   initTheme();
+  syncNavHighlight(parseHash(window.location.hash).view);
   wireShellEvents();
   initPaletteShortcuts(ctx);
 

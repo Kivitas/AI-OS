@@ -57,81 +57,40 @@
   <div class="shell">
     <div id="sidebar-backdrop" class="sidebar-backdrop hidden" aria-hidden="true"></div>
     <nav class="sidebar" id="nav-rail" aria-label="Primary Navigation">
-      <div class="nav-section-title">Workspace</div>
-      <a href="#home" class="nav-item active" data-view="home">
+      <div class="nav-section-title">Workspaces</div>
+      <a href="#home" class="nav-item active" data-workspace="chat" data-view="home">
         <span class="nav-icon" aria-hidden="true">💬</span>
-        <span class="nav-label">Home</span>
+        <span class="nav-label">Chat</span>
       </a>
-      <a href="#brain" class="nav-item" data-view="brain">
+      <a href="#brain" class="nav-item" data-workspace="brain" data-view="brain">
         <span class="nav-icon" aria-hidden="true">🧠</span>
         <span class="nav-label">Brain</span>
       </a>
-      <a href="#box" class="nav-item" data-view="box">
+      <a href="#box" class="nav-item" data-workspace="boxes" data-view="box">
         <span class="nav-icon" aria-hidden="true">📦</span>
-        <span class="nav-label">Box</span>
+        <span class="nav-label">Boxes</span>
       </a>
-      <a href="#tasks" class="nav-item" data-view="tasks">
-        <span class="nav-icon" aria-hidden="true">📋</span>
-        <span class="nav-label">Tasks</span>
-      </a>
-
-      <div class="nav-section-title">Agents &amp; Governance</div>
-      <a href="#agents" class="nav-item" data-view="agents">
+      <a href="#agents" class="nav-item" data-workspace="agents" data-view="agents">
         <span class="nav-icon" aria-hidden="true">🤖</span>
-        <span class="nav-label">Agents &amp; Harnesses</span>
+        <span class="nav-label">Agents</span>
       </a>
-      <a href="#harnesses" class="nav-item" data-view="harnesses">
-        <span class="nav-icon" aria-hidden="true">🔌</span>
-        <span class="nav-label">Harnesses &amp; Tools</span>
-      </a>
-      <a href="#providers" class="nav-item" data-view="providers">
-        <span class="nav-icon" aria-hidden="true">⚡</span>
-        <span class="nav-label">Providers</span>
-      </a>
-      <a href="#approvals" class="nav-item" data-view="approvals">
+      <a href="#approvals" class="nav-item" data-workspace="governance" data-view="approvals">
         <span class="nav-icon" aria-hidden="true">🛡️</span>
-        <span class="nav-label">Approvals</span>
+        <span class="nav-label">Governance</span>
         <span id="approvals-badge" class="nav-badge hidden mono" aria-label="Pending approvals count">0</span>
       </a>
-      <a href="#wallet" class="nav-item" data-view="wallet">
-        <span class="nav-icon" aria-hidden="true">💳</span>
-        <span class="nav-label">Wallet</span>
-      </a>
-
-      <div class="nav-section-title">Runtime &amp; Telemetry</div>
-      <a href="#missions" class="nav-item" data-view="missions">
-        <span class="nav-icon" aria-hidden="true">🚀</span>
-        <span class="nav-label">Missions</span>
-      </a>
-      <a href="#browser" class="nav-item" data-view="browser">
-        <span class="nav-icon" aria-hidden="true">🌐</span>
-        <span class="nav-label">Browser</span>
-      </a>
-      <a href="#traces" class="nav-item" data-view="traces">
-        <span class="nav-icon" aria-hidden="true">📈</span>
-        <span class="nav-label">Activity &amp; Traces</span>
-      </a>
-      <a href="#costs" class="nav-item" data-view="costs">
-        <span class="nav-icon" aria-hidden="true">💰</span>
-        <span class="nav-label">Costs</span>
-      </a>
-      <a href="#overview" class="nav-item" data-view="overview">
-        <span class="nav-icon" aria-hidden="true">📊</span>
-        <span class="nav-label">System Overview</span>
-      </a>
-      <a href="#memory" class="nav-item" data-view="memory">
-        <span class="nav-icon" aria-hidden="true">🗂️</span>
-        <span class="nav-label">Memory &amp; Jobs</span>
-      </a>
-      <a href="#settings" class="nav-item" data-view="settings">
+      <a href="#settings" class="nav-item" data-workspace="system" data-view="settings">
         <span class="nav-icon" aria-hidden="true">⚙️</span>
-        <span class="nav-label">Settings</span>
+        <span class="nav-label">System</span>
       </a>
     </nav>
 
-    <main id="view-root" class="main-pane" role="main" tabindex="-1">
-      <!-- Dynamic view content injected here -->
-    </main>
+    <div class="workspace-shell">
+      <div id="workspace-subtabs" class="workspace-subtabs" role="tablist" aria-label="Workspace sections"></div>
+      <main id="view-root" class="main-pane" role="main" tabindex="-1">
+        <!-- Dynamic view content injected here -->
+      </main>
+    </div>
   </div>
 
   <section id="terminal-drawer" class="terminal-drawer hidden" aria-label="Daemon Console Drawer">

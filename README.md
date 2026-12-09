@@ -77,7 +77,7 @@ AIOS v5.0 separates the **Host Control Plane** from **Isolated Agent Execution B
 - **Providers**: 7 native providers (`anthropic`, `openai`, `google`, `qwen`, `openrouter`, `mistral`, `nvidia`) plus `custom` OpenAI-compatible endpoints, live `/models` sync, and a dedicated `embed` tier.
 
 ### 4. Web UI & PWA (`aios ui`)
-- Modern responsive control center with Dark/Light themes, mobile PWA support, SSE streaming chat, live WebSocket PTY terminals, Brain knowledge graph explorer, Wallet governance, Approval Inbox, and Settings.
+- Modern responsive control center featuring a **6-workspace sidebar** (`Chat`, `Brain`, `Boxes`, `Agents`, `Governance`, `System`), persistent multi-thread Chat with Markdown code blocks + `"Used N Brain notes"` citations + `@` autocomplete, true-color ANSI WebSocket PTY terminal + `/work` File Explorer + clickable Virtual Desktop, and Brain `[[wikilink]]` autocomplete + Split editor + Librarian Activity & lossless Undo.
 
 ### 5. Security, RBAC, Wallet & Observability
 - **RBAC & Access Profiles**: Granular Role-Based Access Control (`aios rbac`) alongside access profiles (`observer`, `operator`, `autonomous`, `root`) and scoped `aios_ag_*` tokens.
@@ -106,22 +106,16 @@ playwright install chromium
 ### Run AIOS
 
 ```bash
-# 1. Verify environment, isolation backends, and dependencies
+# 1. Single-command launcher (starts daemon, auto-detects env keys or local Ollama/LM Studio, provisions default Box, prints one-time authenticated login URL)
+aios up
+
+# 2. Or use standard commands
 aios doctor
-
-# 2. Start the background daemon (UDS / HTTP / SSE / WebSocket)
 aios daemon start
-
-# 3. Open the Web UI control center
 aios ui
-
-# 4. Or launch the interactive command shell
 aios shell
-```
 
-### Run with Docker
-
-```bash
+# 3. Or run with Docker
 docker compose up -d
 ```
 
@@ -131,8 +125,8 @@ docker compose up -d
 
 | Subsystem | Example Commands |
 | :--- | :--- |
-| **System & UI** | `aios doctor`, `aios status`, `aios daemon start`, `aios ui`, `aios shell` |
-| **Box & Isolation** | `aios box create <id>`, `aios box start <id>`, `aios box snapshot <id>`, `aios box restore <snap>` |
+| **System & UI** | `aios up`, `aios doctor`, `aios status`, `aios daemon start`, `aios ui`, `aios shell`, `aios completion bash\|zsh\|fish --install`, `aios --help` |
+| **Box & Isolation** | `aios box create <id>` (alias `ls`/`list`/`rm`/`remove`), `aios box start <id>`, `aios box snapshot <id>` |
 | **Brain & MCP** | `aios brain init`, `aios brain search <query>`, `aios brain mcp`, `aios brain git commit` |
 | **Providers & Costs** | `aios provider list`, `aios provider sync`, `aios cost summary` |
 | **Apps & Signing** | `aios app install <manifest>`, `aios app run <name>.<cmd>` |

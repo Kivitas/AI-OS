@@ -31,6 +31,7 @@ from aios.brain.vault import BrainVault, validate_space
 from aios.core.config import AIOSConfig
 from aios.core.errors import NotFoundError, PolicyDeniedError, UsageError
 from aios.core.models import new_id, utc_now_iso
+from aios.kernel.fs_sandbox import safe_resolve_within
 from aios.kernel.registry import CommandRegistry, CommandSpec
 from aios.store.sqlite_store import SQLiteStore
 
@@ -1051,6 +1052,40 @@ class BrainManager:
         node_dict["backlinks"] = self.backlinks(str(row["node_id"]), agent_id=agent_id)
         return node_dict
 
+    def delete_note_index_and_file(
+        self,
+        node_id: str,
+        rel_path: Optional[str] = None,
+    ) -> None:
+        """Delete a note's Markdown file (confined to active vault root) and remove its index rows."""
+        with self._lock:
+            resolved_target: Optional[Path] = None
+            raw_candidate: Optional[Path] = None
+            active_resolved = self.vault.active_root.resolve()
+            if rel_path:
+                candidate = Path(rel_path)
+                raw_candidate = candidate if candidate.is_absolute() else (active_resolved / candidate)
+                resolved_target = safe_resolve_within(self.vault.active_root, candidate)
+
+            with self.store.transaction(immediate=True):
+                if self._fts5_available:
+                    self.store.execute("DELETE FROM brain_chunks_fts WHERE node_id = ?", (node_id,))
+                self.store.execute("DELETE FROM brain_chunks WHERE node_id = ?", (node_id,))
+                self.store.execute(
+                    "DELETE FROM brain_edges WHERE src = ? OR dst = ?",
+                    (node_id, node_id),
+                )
+                self.store.execute("DELETE FROM brain_nodes WHERE node_id = ?", (node_id,))
+
+            if raw_candidate is not None and raw_candidate.is_symlink():
+                raw_candidate.unlink(missing_ok=True)
+            elif (
+                resolved_target is not None
+                and resolved_target != active_resolved
+                and resolved_target.is_file()
+            ):
+                resolved_target.unlink(missing_ok=True)
+
     def link_nodes(
         self,
         src: str,
@@ -1921,11 +1956,36 @@ class BrainObsidianSyncArgs(BaseModel):
     direction: Literal["bidirectional", "pull", "push"] = "bidirectional"
 
 
+class BrainLibrarianActivityArgs(BaseModel):
+    space: Optional[str] = None
+    limit: int = Field(default=30, ge=1, le=200)
+
+
+class BrainLibrarianUndoArgs(BaseModel):
+    node_id: str = Field(..., min_length=1)
+    space: Optional[str] = None
+
+
 def _resolve_brain(ctx: Any) -> BrainManager:
     mgr = getattr(ctx, "brain", None)
     if mgr is None:
         raise UsageError("Brain manager is not available in this kernel context.")
     return mgr  # type: ignore[no-any-return]
+
+
+def _resolve_librarian(ctx: Any) -> Any:
+    lib = getattr(ctx, "librarian", None)
+    if lib is not None:
+        return lib
+    brain = _resolve_brain(ctx)
+    from aios.brain.librarian import BrainLibrarian
+
+    lib = BrainLibrarian(brain)
+    try:
+        setattr(ctx, "librarian", lib)
+    except Exception:
+        pass
+    return lib
 
 
 def _caller(ctx: Any) -> str:
@@ -2117,6 +2177,35 @@ def _handle_obsidian_sync(ctx: Any, args: BrainObsidianSyncArgs) -> dict[str, An
     return _resolve_brain(ctx).obsidian.sync_now(direction=args.direction)
 
 
+def _handle_librarian_activity(ctx: Any, args: BrainLibrarianActivityArgs) -> dict[str, Any]:
+    caller = _caller(ctx)
+    lib = _resolve_librarian(ctx)
+    activity = lib.recent_activity(
+        limit=args.limit,
+        agent_id=caller,
+        space=args.space,
+    )
+    undo_info = lib.undo_summary(
+        limit=args.limit,
+        agent_id=caller,
+        space=args.space,
+    )
+    return {
+        "activity": activity,
+        "count": len(activity),
+        "undone_count": undo_info["undone_count"],
+        "recent_undos": undo_info["recent_undos"],
+    }
+
+
+def _handle_librarian_undo(ctx: Any, args: BrainLibrarianUndoArgs) -> dict[str, Any]:
+    return _resolve_librarian(ctx).undo_note(
+        node_id=args.node_id,
+        space=args.space,
+        agent_id=_caller(ctx),
+    )
+
+
 def register_commands(registry: CommandRegistry) -> None:
     """Register all ``brain.*`` kernel commands (idempotent)."""
     specs = [
@@ -2255,6 +2344,21 @@ def register_commands(registry: CommandRegistry) -> None:
             args_model=BrainObsidianSyncArgs,
             required_capability="brain.admin",
             handler=_handle_obsidian_sync,
+        ),
+        CommandSpec(
+            name="brain.librarian.activity",
+            description="List recent Brain Librarian extracted notes and undo summary.",
+            args_model=BrainLibrarianActivityArgs,
+            required_capability="brain.read",
+            read_only=True,
+            handler=_handle_librarian_activity,
+        ),
+        CommandSpec(
+            name="brain.librarian.undo",
+            description="Losslessly undo a Brain Librarian-generated note while preserving an event snapshot.",
+            args_model=BrainLibrarianUndoArgs,
+            required_capability="brain.write",
+            handler=_handle_librarian_undo,
         ),
     ]
     for spec in specs:

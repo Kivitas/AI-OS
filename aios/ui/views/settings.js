@@ -22,7 +22,8 @@ function getSavedTier(fallback = 'auto') {
 
 function saveDefaultTier(tier) {
   try {
-    localStorage.setItem(DEFAULT_TIER_KEY, tier);
+    const val = String(tier || '').startsWith('tier:') ? tier : `tier:${tier}`;
+    localStorage.setItem(DEFAULT_TIER_KEY, val);
   } catch {
     // ignore
   }
@@ -67,14 +68,23 @@ export async function renderView(container, ctx) {
     const profilesList = Array.isArray(security.profiles) && security.profiles.length > 0
       ? security.profiles
       : [
-          { name: 'strict', summary: 'Minimal capabilities; requires approval for writes & egress' },
-          { name: 'balanced', summary: 'Standard agent isolation with policy-gated approvals' },
-          { name: 'power', summary: 'Expanded local tooling with audit logging' },
-          { name: 'unrestricted', summary: 'Full root capabilities (trusted environments only)' },
+          { name: 'observer', summary: 'Read-only observation; denies mutations, exec, and external sends' },
+          { name: 'operator', summary: 'Standard safe operations; prompts/approvals on gated tools' },
+          { name: 'autonomous', summary: 'Full routine execution with policy & budget guardrails' },
+          { name: 'root', summary: 'Unrestricted host & administrative capabilities' },
         ];
-    const activeProfile = security.active_profile || 'balanced';
+    const activeProfile = security.active_profile || 'autonomous';
 
     const providerItems = Array.isArray(providers.items) ? providers.items : [];
+
+    function profileBadgeTone(profile) {
+      const p = String(profile || '').toLowerCase();
+      if (p === 'observer') return 'info';
+      if (p === 'operator') return 'ok';
+      if (p === 'autonomous') return 'info';
+      if (p === 'root') return 'warn';
+      return 'neutral';
+    }
 
     container.innerHTML = `
       <div id="settings-view" class="settings-shell">
@@ -240,10 +250,11 @@ export async function renderView(container, ctx) {
               <div style="display:flex;flex-direction:column;gap:4px;">
                 <label for="settings-default-tier" class="text-muted" style="font-size:11px;">Default Routing Tier</label>
                 <select id="settings-default-tier" class="select select-sm mono">
-                  <option value="auto"${viewState.defaultTier === 'auto' ? ' selected' : ''}>auto (balanced router default)</option>
-                  <option value="fast"${viewState.defaultTier === 'fast' ? ' selected' : ''}>fast (low-latency models)</option>
-                  <option value="balanced"${viewState.defaultTier === 'balanced' ? ' selected' : ''}>balanced (general purpose)</option>
-                  <option value="reasoning"${viewState.defaultTier === 'reasoning' ? ' selected' : ''}>reasoning (deep analysis)</option>
+                  <option value="auto"${viewState.defaultTier === 'auto' || viewState.defaultTier === 'tier:auto' ? ' selected' : ''}>auto (dynamic default routing)</option>
+                  <option value="planner"${viewState.defaultTier === 'planner' || viewState.defaultTier === 'tier:planner' ? ' selected' : ''}>planner (complex reasoning)</option>
+                  <option value="coder"${viewState.defaultTier === 'coder' || viewState.defaultTier === 'tier:coder' ? ' selected' : ''}>coder (code generation & debugging)</option>
+                  <option value="fast"${viewState.defaultTier === 'fast' || viewState.defaultTier === 'tier:fast' ? ' selected' : ''}>fast (low-latency completion)</option>
+                  <option value="vision"${viewState.defaultTier === 'vision' || viewState.defaultTier === 'tier:vision' ? ' selected' : ''}>vision (multimodal analysis)</option>
                 </select>
               </div>
               <div class="text-muted" style="font-size:12px;">
@@ -263,7 +274,7 @@ export async function renderView(container, ctx) {
           <section class="panel" aria-labelledby="settings-security-heading">
             <div class="panel-header">
               <h2 id="settings-security-heading" class="panel-title">Security Profile</h2>
-              ${badge(activeProfile.toUpperCase(), activeProfile === 'strict' ? 'info' : activeProfile === 'unrestricted' ? 'warn' : 'ok')}
+              ${badge(activeProfile.toUpperCase(), profileBadgeTone(activeProfile))}
             </div>
             <div class="panel-body" style="display:flex;flex-direction:column;gap:12px;">
               <p class="text-muted" style="font-size:12px;">

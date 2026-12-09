@@ -112,6 +112,8 @@ class MCPServer:
 
     def _read_resource(self, uri: str, agent_id: str) -> dict[str, Any]:
         if uri == "aios://status":
+            if agent_id != "root":
+                self.ctx.policy.authorize(agent_id, "system.read", resource=uri)
             agents = self.ctx.agents.list_agents()
             payload: Any = {
                 "version": aios.__version__,

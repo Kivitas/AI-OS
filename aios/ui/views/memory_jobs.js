@@ -24,13 +24,21 @@ function getActiveAgent(ctx) {
  * Unwraps CommandResult.data and throws descriptive Error on failure.
  */
 async function callRpc(ctx, command, args = {}, opts = {}) {
-  const agentId = opts.agent_id || getActiveAgent(ctx);
+  const agentId = opts.agent_id || opts.agentId || getActiveAgent(ctx);
+  const dryRun = Boolean(opts.dry_run || opts.dryRun);
   let res;
 
   if (ctx && typeof ctx.rpc === 'function') {
-    res = await ctx.rpc(command, args, { agent_id: agentId, ...opts });
+    res = await ctx.rpc(command, args, { agentId, agent_id: agentId, dryRun, ...opts });
   } else if (ctx && ctx.api && typeof ctx.api.rpc === 'function') {
-    res = await ctx.api.rpc(command, args, { agent_id: agentId, ...opts });
+    res = await ctx.api.rpc(command, args, { agent_id: agentId, dry_run: dryRun, ...opts });
+  } else if (ctx && typeof ctx.apiPost === 'function') {
+    res = await ctx.apiPost('/v1/rpc', {
+      command,
+      args,
+      agent_id: agentId,
+      dry_run: dryRun,
+    });
   } else {
     const resp = await fetch('/v1/rpc', {
       method: 'POST',
@@ -40,9 +48,17 @@ async function callRpc(ctx, command, args = {}, opts = {}) {
         command,
         args,
         agent_id: agentId,
-        dry_run: Boolean(opts.dry_run),
+        dry_run: dryRun,
       }),
     });
+    if (resp.status === 401) {
+      try {
+        await ctx?.refreshBootstrap?.();
+      } catch {
+        // ignore
+      }
+      throw new Error('Authentication required (HTTP 401)');
+    }
     if (!resp.ok) {
       const text = await resp.text().catch(() => resp.statusText);
       throw new Error(`HTTP ${resp.status}: ${text}`);

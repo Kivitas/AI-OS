@@ -214,29 +214,43 @@ def parse_json_arg(
 
 
 def _close_kernel(kctx: Any) -> None:
-    plugins = getattr(kctx, "plugins", None)
-    if plugins is not None:
-        p_shutdown = getattr(plugins, "shutdown", None)
-        if callable(p_shutdown):
-            try:
-                p_shutdown()
-            except Exception:
-                pass
-    if getattr(kctx, "browser", None) is not None:
-        close_fn = getattr(kctx.browser, "close", None)
-        if callable(close_fn):
-            try:
-                res = close_fn()
-                if inspect.isawaitable(res):
-                    asyncio.run(res)
-            except Exception:
-                pass
-    store = getattr(kctx, "store", None)
-    if store is not None:
+    if kctx is None:
+        return
+    close_fn = getattr(kctx, "close", None)
+    if callable(close_fn):
         try:
-            store.close()
+            close_fn()
         except Exception:
             pass
+    else:
+        # Fallback for mock contexts or legacy objects
+        plugins = getattr(kctx, "plugins", None)
+        if plugins is not None:
+            p_shutdown = getattr(plugins, "shutdown", None)
+            if callable(p_shutdown):
+                try:
+                    p_shutdown()
+                except Exception:
+                    pass
+        if getattr(kctx, "browser", None) is not None:
+            b_close = getattr(kctx.browser, "close", None)
+            if callable(b_close):
+                try:
+                    res = b_close()
+                    if inspect.isawaitable(res):
+                        try:
+                            asyncio.run(res)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+        store = getattr(kctx, "store", None)
+        if store is not None:
+            try:
+                store.close()
+            except Exception:
+                pass
+
 
 
 def _error_result(

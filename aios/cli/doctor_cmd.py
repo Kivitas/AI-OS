@@ -27,13 +27,38 @@ def version_cmd() -> None:
 @global_options
 def doctor_cmd() -> None:
     """Run enhanced diagnostic checks on the AIOS environment."""
-    from aios.cli.common import _close_kernel, emit_result, get_state
+    from aios.cli.common import _close_kernel, _error_result, emit_result, get_state
     from aios.core.config import AIOSConfig
+    from aios.core.errors import PolicyDeniedError
     from aios.kernel.context import build_kernel
     from aios.kernel.dispatcher import CommandDispatcher
 
     ctx = click.get_current_context()
     state = get_state(ctx)
+
+    if state.in_shell:
+        principal = getattr(state, "shell_principal", None)
+        if principal is None:
+            try:
+                from aios.daemon.routes_settings import _SHELL_PRINCIPAL
+
+                principal = _SHELL_PRINCIPAL.get()
+            except Exception:
+                principal = None
+        if principal is not None and not principal.get("is_root"):
+            principal_agent = str(principal.get("agent_id") or "")
+            if state.agent_id != principal_agent:
+                err = PolicyDeniedError(
+                    "Agent token cannot impersonate another agent",
+                    details={
+                        "authenticated_agent": principal_agent,
+                        "requested_agent": state.agent_id,
+                    },
+                )
+                emit_result(ctx, _error_result("system.doctor", state.agent_id, err), exit_on_finish=False)
+                return
+        invoke_command(ctx, "system.doctor", {}, exit_on_finish=False)
+        return
 
     cfg = AIOSConfig.from_env(state.home)
     kctx = build_kernel(cfg, enable_browser=False)

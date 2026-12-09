@@ -394,6 +394,63 @@ class AgentRuntime:
             out["steps"] = steps
         return out
 
+    def _extract_recalled_notes(
+        self,
+        assembled: dict[str, Any],
+        recalled_notes: list[dict[str, str]],
+        seen_ids: set[str],
+        limit: int = 12,
+    ) -> None:
+        if len(recalled_notes) >= limit or not isinstance(assembled, dict):
+            return
+
+        candidates: list[dict[str, Any]] = []
+        for key in ("pinned_notes", "relevant_notes", "notes_used"):
+            items = assembled.get(key)
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict):
+                        candidates.append(item)
+
+        missing_kind_ids: list[str] = []
+        staged: list[dict[str, str]] = []
+        for item in candidates:
+            if len(recalled_notes) + len(staged) >= limit:
+                break
+            nid = str(item.get("node_id") or "").strip()
+            if not nid or nid in seen_ids:
+                continue
+            seen_ids.add(nid)
+            kind = str(item.get("kind") or "").strip()
+            if not kind:
+                missing_kind_ids.append(nid)
+            staged.append(
+                {
+                    "node_id": nid,
+                    "title": str(item.get("title") or nid),
+                    "space": str(item.get("space") or ""),
+                    "kind": kind,
+                }
+            )
+
+        kind_map: dict[str, str] = {}
+        if missing_kind_ids:
+            try:
+                marks = ",".join("?" for _ in missing_kind_ids)
+                rows = self.ctx.store.fetchall(
+                    f"SELECT node_id, kind FROM brain_nodes WHERE node_id IN ({marks})",
+                    tuple(missing_kind_ids),
+                )
+                for r in rows:
+                    kind_map[str(r["node_id"])] = str(r["kind"] or "note")
+            except Exception:
+                pass
+
+        for entry in staged:
+            if not entry["kind"]:
+                entry["kind"] = kind_map.get(entry["node_id"], "note")
+            recalled_notes.append(entry)
+
     def _execute_loop(
         self,
         *,
@@ -411,6 +468,8 @@ class AgentRuntime:
         cost_usd: float,
     ) -> dict[str, Any]:
         tools, name_map = self.build_tools(agent_id=agent_id, tool_prefixes=tool_prefixes)
+        recalled_notes: list[dict[str, str]] = []
+        recalled_seen: set[str] = set()
 
         def _snapshot() -> dict[str, Any]:
             persisted_msgs = (
@@ -422,6 +481,11 @@ class AgentRuntime:
                 "messages": persisted_msgs,
                 "tool_prefixes": tool_prefixes,
             }
+
+        def _finish() -> dict[str, Any]:
+            res = self.get_run(run_id, include_steps=True)
+            res["recalled_notes"] = list(recalled_notes)
+            return res
 
         while step_count < max_steps:
             if self._is_cancelled(run_id):
@@ -435,7 +499,7 @@ class AgentRuntime:
                     state=_snapshot(),
                 )
                 self._emit_event("runtime.run.cancelled", agent_id, {"run_id": run_id, "step_count": step_count})
-                return self.get_run(run_id, include_steps=True)
+                return _finish()
 
             assembler = self._get_context_assembler()
             if assembler is not None:
@@ -451,6 +515,7 @@ class AgentRuntime:
                     max_tokens=6000,
                     run_id=run_id,
                 )
+                self._extract_recalled_notes(assembled, recalled_notes, recalled_seen, limit=12)
                 prompt_messages = assembled["messages"]
             else:
                 if len(messages) > _MAX_CONTEXT_MESSAGES:
@@ -487,7 +552,7 @@ class AgentRuntime:
                     agent_id,
                     {"run_id": run_id, "status": "budget_exceeded", "error": exc.message},
                 )
-                return self.get_run(run_id, include_steps=True)
+                return _finish()
             except Exception as exc:
                 err_msg = getattr(exc, "message", None) or str(exc) or exc.__class__.__name__
                 self._update_run(
@@ -505,7 +570,7 @@ class AgentRuntime:
                     agent_id,
                     {"run_id": run_id, "status": "failed", "error": err_msg},
                 )
-                return self.get_run(run_id, include_steps=True)
+                return _finish()
 
             step_count += 1
             tokens_in += resp.usage.tokens_in
@@ -732,7 +797,7 @@ class AgentRuntime:
                     "cost_usd": round(cost_usd, 8),
                 },
             )
-            return self.get_run(run_id, include_steps=True)
+            return _finish()
 
         # Max steps reached
         self._update_run(
@@ -749,7 +814,7 @@ class AgentRuntime:
             agent_id,
             {"run_id": run_id, "step_count": step_count, "max_steps": max_steps},
         )
-        return self.get_run(run_id, include_steps=True)
+        return _finish()
 
     def run(
         self,

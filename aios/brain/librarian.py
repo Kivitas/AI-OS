@@ -7,11 +7,16 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
+from pathlib import Path
 from typing import Any, Callable, Optional, TYPE_CHECKING
 from urllib.parse import urlparse
 
-from aios.brain.parser import slugify
+from aios.brain.parser import parse_markdown, slugify
+from aios.brain.vault import validate_space
+from aios.core.errors import NotFoundError, UsageError
 from aios.core.models import utc_now_iso
+from aios.kernel.fs_sandbox import safe_resolve_within
 
 if TYPE_CHECKING:
     from aios.brain.manager import BrainManager
@@ -727,4 +732,377 @@ class BrainLibrarian:
             "conflicts_detected": conflicts_detected,
             "last_event_seq": max_seq,
             "mode": used_mode,
+        }
+
+    @staticmethod
+    def _clamp_limit(limit: int, default: int = 50) -> int:
+        try:
+            return max(1, min(int(limit), 200))
+        except (TypeError, ValueError):
+            return default
+
+    def recent_activity(
+        self,
+        limit: int = 50,
+        agent_id: str = "root",
+        space: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        """List recent Librarian-created notes across readable spaces (with conflict & snippet metadata)."""
+        eff_limit = self._clamp_limit(limit, default=50)
+        eff_agent = (agent_id or "root").strip() or "root"
+
+        eff_space: Optional[str] = None
+        if space is not None:
+            eff_space = validate_space(space)
+            self.brain.assert_access(eff_space, eff_agent, required="read")
+
+        sql_limit = max(eff_limit * 5, 500)
+        if eff_space is not None:
+            rows = self.brain.store.fetchall(
+                """
+                SELECT node_id, space, kind, title, slug, path, props_json, created_by, created_at, updated_at
+                FROM brain_nodes
+                WHERE space = ?
+                  AND (props_json LIKE '%"librarian"%' OR props_json LIKE '%"provenance_event_id"%')
+                ORDER BY updated_at DESC, created_at DESC
+                LIMIT ?
+                """,
+                (eff_space, sql_limit),
+            )
+        else:
+            space_rows = self.brain.store.fetchall("SELECT DISTINCT space FROM brain_nodes")
+            readable_spaces = [
+                str(r["space"])
+                for r in space_rows
+                if self.brain.can_access(str(r["space"]), eff_agent, required="read")
+            ]
+            if not readable_spaces:
+                return []
+            marks = ",".join("?" for _ in readable_spaces)
+            rows = self.brain.store.fetchall(
+                f"""
+                SELECT node_id, space, kind, title, slug, path, props_json, created_by, created_at, updated_at
+                FROM brain_nodes
+                WHERE space IN ({marks})
+                  AND (props_json LIKE '%"librarian"%' OR props_json LIKE '%"provenance_event_id"%')
+                ORDER BY updated_at DESC, created_at DESC
+                LIMIT ?
+                """,
+                [*readable_spaces, sql_limit],
+            )
+
+        selected: list[tuple[sqlite3.Row, dict[str, Any], list[str], Optional[str]]] = []
+        for row in rows:
+            node_space = str(row["space"])
+            if not self.brain.can_access(node_space, eff_agent, required="read"):
+                continue
+            try:
+                props = json.loads(row["props_json"] or "{}")
+            except ValueError:
+                props = {}
+            if not isinstance(props, dict):
+                props = {}
+
+            raw_tags = props.get("tags", [])
+            tags = (
+                [str(t).strip().lower() for t in raw_tags if str(t).strip()]
+                if isinstance(raw_tags, list)
+                else []
+            )
+            prov_raw = props.get("provenance_event_id")
+            provenance_event_id = (
+                str(prov_raw).strip()
+                if prov_raw is not None and str(prov_raw).strip()
+                else None
+            )
+            if "librarian" not in tags and not provenance_event_id:
+                continue
+
+            selected.append((row, props, tags, provenance_event_id))
+            if len(selected) >= eff_limit:
+                break
+
+        if not selected:
+            return []
+
+        node_ids = [str(r["node_id"]) for r, _, _, _ in selected]
+        marks = ",".join("?" for _ in node_ids)
+
+        conflict_map: dict[str, str] = {}
+        edge_rows = self.brain.store.fetchall(
+            f"""
+            SELECT src, rel
+            FROM brain_edges
+            WHERE src IN ({marks}) AND rel IN ('supersedes', 'contradicts')
+            ORDER BY created_at DESC
+            """,
+            node_ids,
+        )
+        for er in edge_rows:
+            src_id = str(er["src"])
+            if src_id not in conflict_map:
+                conflict_map[src_id] = str(er["rel"])
+
+        snippet_map: dict[str, str] = {}
+        chunk_rows = self.brain.store.fetchall(
+            f"""
+            SELECT node_id, chunk_index, text
+            FROM brain_chunks
+            WHERE node_id IN ({marks})
+            ORDER BY node_id ASC, chunk_index ASC
+            """,
+            node_ids,
+        )
+        for cr in chunk_rows:
+            nid = str(cr["node_id"])
+            if nid not in snippet_map:
+                txt = str(cr["text"] or "").strip()
+                if txt:
+                    snippet_map[nid] = txt[:280].strip()
+
+        results: list[dict[str, Any]] = []
+        for row, props, tags, provenance_event_id in selected:
+            nid = str(row["node_id"])
+            title = str(row["title"])
+            snippet = snippet_map.get(nid, "")
+            if not snippet:
+                try:
+                    raw_md = self.brain.vault.read_note(str(row["path"]))
+                    parsed = parse_markdown(raw_md, filename_stem=str(row["slug"]))
+                    snippet = parsed.body[:280].strip()
+                except Exception:
+                    snippet = ""
+            if not snippet:
+                snippet = title
+
+            fk_raw = props.get("fact_key")
+            fact_key = str(fk_raw).strip() if fk_raw is not None and str(fk_raw).strip() else None
+            fv_raw = props.get("fact_value")
+            fact_value = str(fv_raw) if fv_raw is not None and str(fv_raw) != "" else None
+            conflict_rel = conflict_map.get(nid)
+            conflict_resolved = bool(props.get("conflict_resolved")) or (conflict_rel is not None)
+
+            results.append(
+                {
+                    "node_id": nid,
+                    "title": title,
+                    "space": str(row["space"]),
+                    "kind": str(row["kind"]),
+                    "tags": tags,
+                    "created_at": str(row["created_at"]),
+                    "updated_at": str(row["updated_at"]),
+                    "provenance_event_id": provenance_event_id,
+                    "fact_key": fact_key,
+                    "fact_value": fact_value,
+                    "conflict_resolved": conflict_resolved,
+                    "conflict_rel": conflict_rel,
+                    "snippet": snippet,
+                }
+            )
+        return results
+
+    def undo_summary(
+        self,
+        limit: int = 30,
+        agent_id: str = "root",
+        space: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Return total undone count and recent ``librarian.undo`` summaries visible to ``agent_id``."""
+        eff_limit = self._clamp_limit(limit, default=30)
+        eff_agent = (agent_id or "root").strip() or "root"
+
+        if space is not None:
+            eff_space = validate_space(space)
+            self.brain.assert_access(eff_space, eff_agent, required="read")
+            rows = self.brain.store.fetchall(
+                """
+                SELECT event_id, seq, agent_id, space, payload_json, created_at
+                FROM brain_events
+                WHERE kind = 'librarian.undo' AND space = ?
+                ORDER BY seq DESC
+                """,
+                (eff_space,),
+            )
+        else:
+            rows = self.brain.store.fetchall(
+                """
+                SELECT event_id, seq, agent_id, space, payload_json, created_at
+                FROM brain_events
+                WHERE kind = 'librarian.undo'
+                ORDER BY seq DESC
+                """
+            )
+
+        undone_count = 0
+        recent_undos: list[dict[str, Any]] = []
+        for row in rows:
+            ev_space = str(row["space"])
+            if not self.brain.can_access(ev_space, eff_agent, required="read"):
+                continue
+            undone_count += 1
+            if len(recent_undos) < eff_limit:
+                try:
+                    payload = json.loads(row["payload_json"] or "{}")
+                except ValueError:
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                recent_undos.append(
+                    {
+                        "undo_event_id": str(row["event_id"]),
+                        "seq": int(row["seq"]),
+                        "node_id": str(payload.get("undone_node_id") or ""),
+                        "title": str(payload.get("title") or ""),
+                        "space": ev_space,
+                        "kind": str(payload.get("kind") or "note"),
+                        "agent_id": str(row["agent_id"]),
+                        "created_at": str(row["created_at"]),
+                        "provenance_event_id": payload.get("provenance_event_id"),
+                    }
+                )
+        return {
+            "undone_count": undone_count,
+            "recent_undos": recent_undos,
+        }
+
+    def _resolve_undo_target(
+        self,
+        node_id: str,
+        space: Optional[str],
+        agent_id: str,
+    ) -> sqlite3.Row:
+        ident = (node_id or "").strip()
+        if not ident:
+            raise UsageError("node_id must be non-empty.")
+
+        if space is not None:
+            eff_space = validate_space(space)
+            self.brain.assert_access(eff_space, agent_id, required="write")
+            slug = slugify(ident)
+            row = self.brain.store.fetchone(
+                """
+                SELECT * FROM brain_nodes
+                WHERE space = ? AND (node_id = ? OR slug = ? OR node_id = ?)
+                """,
+                (eff_space, ident, slug, f"{eff_space}/{slug}"),
+            )
+            if row is None:
+                raise NotFoundError(
+                    f"Brain note not found: '{node_id}' in space '{eff_space}'",
+                    details={"node_id": node_id, "space": eff_space},
+                )
+            return row
+
+        # Exact node_id match
+        row = self.brain.store.fetchone(
+            "SELECT * FROM brain_nodes WHERE node_id = ?",
+            (ident,),
+        )
+        if row is not None:
+            return row
+
+        # Bare slug / title match across spaces readable by caller
+        slug = slugify(ident)
+        candidates = self.brain.store.fetchall(
+            """
+            SELECT * FROM brain_nodes
+            WHERE slug = ? OR lower(title) = lower(?)
+            ORDER BY updated_at DESC, created_at DESC
+            """,
+            (slug, ident),
+        )
+        accessible = [
+            r
+            for r in candidates
+            if self.brain.can_access(str(r["space"]), agent_id, required="read")
+        ]
+        if not accessible:
+            raise NotFoundError(
+                f"Brain note not found: '{node_id}'",
+                details={"node_id": node_id},
+            )
+        if len(accessible) > 1:
+            raise UsageError(
+                f"Ambiguous note identifier '{node_id}' matched {len(accessible)} notes across spaces; specify 'space'.",
+                details={
+                    "node_id": node_id,
+                    "spaces": [str(r["space"]) for r in accessible],
+                },
+            )
+        return accessible[0]
+
+    def undo_note(
+        self,
+        node_id: str,
+        space: Optional[str] = None,
+        agent_id: str = "root",
+    ) -> dict[str, Any]:
+        """Losslessly undo a Librarian-generated note by snapshotting a ``librarian.undo`` event and removing disk/index entries."""
+        eff_agent = (agent_id or "root").strip() or "root"
+        target_row = self._resolve_undo_target(node_id=node_id, space=space, agent_id=eff_agent)
+        target_id = str(target_row["node_id"])
+        target_space = str(target_row["space"])
+
+        self.brain.assert_access(target_space, eff_agent, required="write")
+
+        try:
+            note = self.brain.read_note(target_id, space=target_space, agent_id=eff_agent)
+        except NotFoundError:
+            note = self.brain._row_to_node_dict(target_row)
+            chunk_rows = self.brain.store.fetchall(
+                "SELECT text FROM brain_chunks WHERE node_id = ? ORDER BY chunk_index ASC",
+                (target_id,),
+            )
+            note["body"] = "\n\n".join(str(r["text"]) for r in chunk_rows if r["text"]).strip()
+            note["raw_markdown"] = ""
+
+        tags = [str(t).strip().lower() for t in (note.get("tags") or []) if str(t).strip()]
+        props = note.get("props") if isinstance(note.get("props"), dict) else {}
+        prov_val = props.get("provenance_event_id")
+        has_provenance = prov_val is not None and bool(str(prov_val).strip())
+
+        if "librarian" not in tags and not has_provenance:
+            raise UsageError(
+                "Only Librarian-generated notes can be undone via librarian.undo",
+                details={"node_id": target_id, "space": target_space},
+            )
+
+        rel_path = str(target_row["path"] or "")
+        if rel_path:
+            safe_resolve_within(self.brain.vault.active_root, Path(rel_path))
+
+        note_title = str(note.get("title") or target_row["title"])
+        raw_payload: dict[str, Any] = {
+            "undone_node_id": target_id,
+            "space": target_space,
+            "title": note_title,
+            "kind": str(note.get("kind") or target_row["kind"]),
+            "slug": str(note.get("slug") or target_row["slug"]),
+            "path": rel_path,
+            "tags": tags,
+            "props": props,
+            "body": str(note.get("body") or ""),
+            "raw_markdown": str(note.get("raw_markdown") or ""),
+            "provenance_event_id": str(prov_val).strip() if has_provenance else None,
+            "fact_key": props.get("fact_key"),
+            "fact_value": props.get("fact_value"),
+            "undone_by": eff_agent,
+        }
+        undo_payload = json.loads(json.dumps(raw_payload, default=str))
+
+        undo_evt = self.brain.append_event(
+            kind="librarian.undo",
+            payload=undo_payload,
+            agent_id=eff_agent,
+            space=target_space,
+        )
+
+        self.brain.delete_note_index_and_file(node_id=target_id, rel_path=rel_path)
+
+        return {
+            "undone": True,
+            "node_id": target_id,
+            "space": target_space,
+            "title": note_title,
+            "undo_event_id": undo_evt["event_id"],
         }

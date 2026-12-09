@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -68,8 +69,25 @@ class _SimpleWSClient:
         self.accepted = False
         self.close_code: Optional[int] = None
         self.rejected_status: Optional[int] = None
+        self._closed = False
+        self._partial_text: list[str] = []
         self._buffered_messages: list[str] = []
         self._handshake()
+
+    def _consume_events(self) -> None:
+        for ev in self.ws.events():
+            if isinstance(ev, AcceptConnection):
+                self.accepted = True
+            elif isinstance(ev, RejectConnection):
+                self.rejected_status = ev.status_code
+            elif isinstance(ev, CloseConnection):
+                self.close_code = ev.code
+                self._closed = True
+            elif isinstance(ev, TextMessage):
+                self._partial_text.append(ev.data)
+                if ev.message_finished:
+                    self._buffered_messages.append("".join(self._partial_text))
+                    self._partial_text.clear()
 
     def _handshake(self) -> None:
         while not self.accepted and self.close_code is None and self.rejected_status is None:
@@ -77,15 +95,7 @@ class _SimpleWSClient:
             if not data:
                 break
             self.ws.receive_data(data)
-            for ev in self.ws.events():
-                if isinstance(ev, AcceptConnection):
-                    self.accepted = True
-                elif isinstance(ev, RejectConnection):
-                    self.rejected_status = ev.status_code
-                elif isinstance(ev, CloseConnection):
-                    self.close_code = ev.code
-                elif isinstance(ev, TextMessage):
-                    self._buffered_messages.append(ev.data)
+            self._consume_events()
 
     def send_text(self, text: str) -> None:
         self.sock.sendall(self.ws.send(Message(data=text)))
@@ -96,20 +106,19 @@ class _SimpleWSClient:
             if self._buffered_messages:
                 raw = self._buffered_messages.pop(0)
                 return json.loads(raw)
+            if self._closed:
+                return None
             self.sock.settimeout(max(0.1, deadline - time.monotonic()))
             try:
-                data = self.sock.recv(4096)
+                data = self.sock.recv(65536)
             except socket.timeout:
                 break
             if not data:
                 break
             self.ws.receive_data(data)
-            for ev in self.ws.events():
-                if isinstance(ev, TextMessage):
-                    self._buffered_messages.append(ev.data)
-                elif isinstance(ev, CloseConnection):
-                    self.close_code = ev.code
-                    return None
+            self._consume_events()
+        if self._buffered_messages:
+            return json.loads(self._buffered_messages.pop(0))
         return None
 
     def close(self) -> None:
@@ -259,6 +268,55 @@ class TestPhase3UIUX(unittest.TestCase):
                         break
             self.assertIn("AIOS_PTY_ECHO_TEST", collected)
             ws.send_text(json.dumps({"type": "input", "data": "exit\n"}))
+        finally:
+            ws.close()
+
+    def test_pty_websocket_large_burst_backpressure_and_clean_exit(self) -> None:
+        """Streaming >1.2 MB and exiting immediately must flush all output and emit exit without hanging."""
+        ws = _SimpleWSClient(
+            "127.0.0.1",
+            self.port,
+            "/v1/ws/pty",
+            headers={"X-AIOS-Token": self.token},
+        )
+        try:
+            self.assertTrue(ws.accepted, f"WS not accepted: status={ws.rejected_status} close={ws.close_code}")
+            ready = ws.recv_json(timeout_s=5.0)
+            self.assertIsNotNone(ready)
+            assert ready is not None
+            self.assertEqual(ready["type"], "ready")
+
+            burst_bytes = 1300 * 1024  # > 1.2 MiB (>256 x 4 KiB chunks)
+            cmd = (
+                f"{sys.executable} -c "
+                f"'import sys; sys.stdout.write(\"X\" * {burst_bytes} + \"\\nBURST_DONE\\n\"); sys.stdout.flush()'; "
+                "exit 0\n"
+            )
+            ws.send_text(json.dumps({"type": "input", "data": cmd}))
+
+            total_x = 0
+            tail_window = ""
+            exit_msg: Optional[dict[str, Any]] = None
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                remaining = max(0.2, deadline - time.monotonic())
+                msg = ws.recv_json(timeout_s=min(5.0, remaining))
+                if msg is None:
+                    break
+                mtype = msg.get("type")
+                if mtype == "output":
+                    chunk = str(msg.get("data", ""))
+                    total_x += chunk.count("X")
+                    tail_window = (tail_window + chunk)[-256:]
+                elif mtype == "exit":
+                    exit_msg = msg
+                    break
+
+            self.assertIsNotNone(exit_msg, "PTY WebSocket hung or closed without emitting exit event after >1.2 MB burst")
+            assert exit_msg is not None
+            self.assertEqual(exit_msg.get("exit_code"), 0)
+            self.assertGreaterEqual(total_x, burst_bytes, f"Expected >= {burst_bytes} burst bytes, got {total_x}")
+            self.assertIn("BURST_DONE", tail_window)
         finally:
             ws.close()
 

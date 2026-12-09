@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [5.0.0] - 2026-12-05
 
 ### Added
+- **User Experience & Security Hardening (Tiers 1–3)**:
+  - `aios up` one-command launcher with env-key & local Ollama/LM Studio loopback auto-detection.
+  - Categorized `aios --help`, universal `ls`/`list`/`rm`/`remove`/`delete` CLI aliases, and `aios completion`.
+  - Persistent SQLite chat threads, Markdown/code-block actions, Brain recall citations, `@` autocomplete & file attachments, and Chat `Tools` toggle.
+  - True-color VT100/ANSI WebSocket PTY with backpressure, Box `/work` file browser/upload/zip download, and interactive Virtual Desktop canvas.
+  - Consolidated 6-workspace UI shell with sub-tabs, Brain `[[wikilink]]` autocomplete, Split preview, neighborhood graph filters, and Librarian Activity with lossless Undo.
+  - Carbon security hardening: `/v1/shell/exec` privilege-escalation guards, `POST /mcp` body/batch/resource-scope caps, dual-app shared scheduler/thread state, and `Dockerfile`/`docker-compose.yml` healthcheck & volume alignment.
 - **Enforced Container Isolation & Egress Proxy**: Hardened Podman/Docker container backend and MicroVM backend (`firecracker`/`qemu`/`cloud-hypervisor`) with `allow_lan=False` by default, snapshot/restore lifecycle, and an enforced HTTP/HTTPS egress proxy supporting `open`, `logged`, `allowlist`, and `offline` modes.
 - **5k-Note Brain & Obsidian MCP**: High-scale Obsidian-compatible local Markdown knowledge vault (`~/.aios/brain/`) benchmarked to 5,000+ notes with `[[wikilinks]]`, `#tags`, YAML front matter, hybrid BM25 + vector + graph search, lossless context assembly, Git sync, built-in Brain MCP server (`/v1/brain/mcp` & stdio), and external Obsidian MCP integration.
 - **Real Agent Harnesses**: Native integration and Box-bridged execution for **Hermes**, **OpenClaw**, **Claude Code**, **Codex**, and **Aider**, backed by 7 native LLM providers (`anthropic`, `openai`, `google`, `qwen`, `openrouter`, `mistral`, `nvidia`) plus `custom` OpenAI-compatible endpoints with live `/models` sync.

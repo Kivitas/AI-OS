@@ -136,6 +136,14 @@ class TestE2EUI(unittest.TestCase):
         card.wait_for(state="visible", timeout=10000)
         return card.locator(".kpi-value").inner_text().strip()
 
+    def _nav_to(self, page: Any, workspace: str, view: str) -> None:
+        ws_nav = page.locator(f'#nav-rail .nav-item[data-workspace="{workspace}"]')
+        ws_nav.wait_for(state="visible", timeout=15000)
+        ws_nav.click()
+        subtab = page.locator(f'#workspace-subtabs [data-view="{view}"]')
+        subtab.wait_for(state="visible", timeout=15000)
+        subtab.click()
+
     def test_e2e_ui_control_plane(self) -> None:
         # Step 2: Obtain one-time auth_url via `aios --home <tmp> --json ui --port <port>`
         rc, ui_res, proc = self._run_cli(
@@ -194,9 +202,8 @@ class TestE2EUI(unittest.TestCase):
                 modal_classes = page.locator("#modal-root").get_attribute("class") or ""
                 self.assertIn("hidden", modal_classes.split(), "Auth modal should not be visible after ticket exchange")
 
-                # v4.0 lands on Chat-First Home (#home); navigate to System Overview for legacy overview KPIs
-                page.locator(".nav-item[data-view='overview']").wait_for(state="visible", timeout=15000)
-                page.locator(".nav-item[data-view='overview']").click()
+                # Lands on Chat-First Home (#home); navigate via System -> Overview sub-tab
+                self._nav_to(page, "system", "overview")
                 page.locator("h2", has_text="Mission Control Overview").wait_for(state="visible", timeout=15000)
 
                 version_text = page.locator("#aios-version").inner_text().strip()
@@ -372,7 +379,7 @@ class TestE2EUI(unittest.TestCase):
                 self._capture(page, "ui_01_overview.png")
 
                 # 2) #browser
-                page.locator('#nav-rail a[href="#browser"]').click()
+                self._nav_to(page, "boxes", "browser")
                 page.locator("#browser-viewport-img").wait_for(state="visible", timeout=15000)
                 page.wait_for_function(
                     """() => {
@@ -404,7 +411,7 @@ class TestE2EUI(unittest.TestCase):
                 self._capture(page, "ui_02_browser_workbench.png")
 
                 # 3) #wallet
-                page.locator('#nav-rail a[href="#wallet"]').click()
+                self._nav_to(page, "governance", "wallet")
                 page.locator("#wallet-console").wait_for(state="visible", timeout=15000)
                 page.locator("#wallet-console").get_by_text("treasury").first.wait_for(state="visible", timeout=10000)
                 page.locator("#wallet-console").get_by_text("sol-ops").first.wait_for(state="visible", timeout=10000)
@@ -437,7 +444,7 @@ class TestE2EUI(unittest.TestCase):
                 )
 
                 # 4) #agents
-                page.locator('#nav-rail a[href="#agents"]').click()
+                self._nav_to(page, "agents", "agents")
                 page.locator("#wallet-console").wait_for(state="detached", timeout=15000)
                 page.wait_for_function(
                     """() => {
@@ -454,7 +461,7 @@ class TestE2EUI(unittest.TestCase):
                 self._capture(page, "ui_04_agents_policy.png")
 
                 # 5) #memory
-                page.locator('#nav-rail a[href="#memory"]').click()
+                self._nav_to(page, "brain", "memory")
                 page.locator("#recall-form").wait_for(state="visible", timeout=15000)
                 page.locator("#recall-query").fill("quantum-alpha treasury")
                 page.locator("#recall-form button[type='submit']").click()
@@ -470,7 +477,7 @@ class TestE2EUI(unittest.TestCase):
                 self._capture(page, "ui_05_memory_jobs.png")
 
                 # 6) #traces
-                page.locator('#nav-rail a[href="#traces"]').click()
+                self._nav_to(page, "system", "traces")
                 first_trace_row = page.locator(".trace-row").first
                 first_trace_row.wait_for(state="visible", timeout=15000)
                 first_trace_row.click()

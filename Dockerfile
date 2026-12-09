@@ -33,7 +33,8 @@ VOLUME ["/data/aios"]
 EXPOSE 8420
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD python3 -c "import os, sys, urllib.request; port = os.environ.get('AIOS_HTTP_PORT', '8420'); resp = urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=3); sys.exit(0 if resp.status == 200 else 1)"
+    CMD python3 -c "import os, sys, urllib.request; port = os.environ.get('AIOS_HTTP_PORT', '8420'); resp = urllib.request.urlopen(f'http://127.0.0.1:{port}/v1/health', timeout=3); sys.exit(0 if resp.status == 200 else 1)"
 
 ENTRYPOINT ["aios"]
-CMD ["daemon", "start", "--foreground", "--http-port", "8420"]
+CMD ["daemon", "start", "--foreground", "--http-host", "0.0.0.0", "--http-port", "8420"]
+

@@ -7,16 +7,19 @@ from typing import Optional
 import click
 
 from aios.cli.backup_cmd import backup_group
+from aios.cli.cli_utils import CategorizedGroup, install_cli_aliases
 from aios.cli.common import CLIState, global_options
+from aios.cli.completion_cmd import completion as completion_cmd
 from aios.cli.daemon_cmd import daemon
 from aios.cli.doctor_cmd import doctor_cmd, status_cmd, version_cmd
 from aios.cli.onboard_cmd import onboard_cmd, restore_cmd, service_file_cmd
 from aios.cli.shell import shell
 from aios.cli.tools_cmd import tools
 from aios.cli.ui_cmd import ui_cmd
+from aios.cli.up_cmd import up_cmd
 
 
-@click.group(name="aios")
+@click.group(name="aios", cls=CategorizedGroup)
 @global_options
 @click.pass_context
 def cli(ctx: click.Context) -> None:
@@ -32,6 +35,8 @@ cli.add_command(tools, name="tools")
 cli.add_command(shell, name="shell")
 cli.add_command(ui_cmd, name="ui")
 cli.add_command(onboard_cmd, name="onboard")
+cli.add_command(up_cmd, name="up")
+cli.add_command(completion_cmd, name="completion")
 cli.add_command(backup_group, name="backup")
 cli.add_command(restore_cmd, name="restore")
 cli.add_command(service_file_cmd, name="service-file")
@@ -88,6 +93,8 @@ for _mod_path, _attr, _name in (
     ("aios.cli.cost_cmd", "cost_group", "cost"),
 ):
     _attach_optional_group(_mod_path, _attr, _name)
+
+install_cli_aliases(cli)
 
 
 def main() -> None:

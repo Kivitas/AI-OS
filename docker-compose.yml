@@ -7,11 +7,12 @@ services:
     ports:
       - "8420:8420"
     volumes:
-      - aios_data:/data/.aios
+      - aios_data:/data/aios
     environment:
-      - AIOS_HOME=/data/.aios
+      - AIOS_HOME=/data/aios
     restart: unless-stopped
-    command: ["daemon", "start", "--host", "0.0.0.0", "--port", "8420"]
+    command: ["daemon", "start", "--foreground", "--http-host", "0.0.0.0", "--http-port", "8420"]
+
 
   ollama:
     image: ollama/ollama:latest

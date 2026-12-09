@@ -60,6 +60,8 @@ export async function renderView(container, ctx) {
     policyData: null,
     activeTool: null, // 'create' | 'faucet' | 'send' | null
     approvalBanner: null,
+    selectedChain: 'auto',
+    rpcUrl: '',
     loading: false,
   };
 
@@ -139,8 +141,15 @@ export async function renderView(container, ctx) {
         viewState.accounts = acctRes.data.accounts;
         await Promise.all(
           viewState.accounts.map(async (acct) => {
-            const chain = acct.chain_type === 'sol' ? 'sim-sol' : 'sim-eth';
-            const balRes = await safeRpc('wallet.balance', { account: acct.name, chain });
+            let chain = viewState.selectedChain;
+            if (chain === 'auto') {
+              chain = acct.chain_type === 'sol' ? 'sim-sol' : 'sim-eth';
+            }
+            const args = { account: acct.name, chain };
+            if (viewState.selectedChain === 'custom' && viewState.rpcUrl) {
+              args.rpc_url = viewState.rpcUrl;
+            }
+            const balRes = await safeRpc('wallet.balance', args);
             if (balRes && balRes.ok && balRes.data) {
               viewState.balances.set(acct.name, balRes.data);
             }
@@ -344,6 +353,23 @@ export async function renderView(container, ctx) {
                 <label for="w-send-acct" class="text-muted" style="font-size:11px;">From Account</label>
                 <select id="w-send-acct" class="select select-sm mono">${acctOpts}</select>
               </div>
+              <div style="display:flex;flex-direction:column;gap:4px;min-width:140px;">
+                <label for="w-send-chain" class="text-muted" style="font-size:11px;">Chain</label>
+                <select id="w-send-chain" class="select select-sm mono">
+                  <option value="auto">auto (Account Default)</option>
+                  <option value="sim-eth">sim-eth</option>
+                  <option value="sim-sol">sim-sol</option>
+                  <option value="ethereum">ethereum</option>
+                  <option value="sepolia">sepolia</option>
+                  <option value="base">base</option>
+                  <option value="solana">solana</option>
+                  <option value="solana-devnet">solana-devnet</option>
+                </select>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:4px;min-width:160px;">
+                <label for="w-send-rpc" class="text-muted" style="font-size:11px;">RPC URL (Optional)</label>
+                <input id="w-send-rpc" class="input input-sm mono" placeholder="https://..." />
+              </div>
               <div style="display:flex;flex-direction:column;gap:4px;min-width:200px;flex:2;">
                 <label for="w-send-to" class="text-muted" style="font-size:11px;">Recipient Address</label>
                 <input id="w-send-to" class="input input-sm mono" placeholder="0x... or base58 address" required />
@@ -507,9 +533,29 @@ export async function renderView(container, ctx) {
 
     return `
       <section class="panel" aria-labelledby="wallet-accounts-heading">
-        <div class="panel-header">
+        <div class="panel-header" style="flex-wrap:wrap;gap:8px;">
           <h2 id="wallet-accounts-heading" class="panel-title">Accounts &amp; Balances</h2>
-          ${badge(`${viewState.accounts.length} ACCOUNTS`, 'neutral')}
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <div style="display:flex;align-items:center;gap:4px;">
+              <label for="wallet-balance-chain" class="text-muted" style="font-size:11px;">Chain:</label>
+              <select id="wallet-balance-chain" class="select select-sm mono" aria-label="Select chain for balance query">
+                <option value="auto"${viewState.selectedChain === 'auto' ? ' selected' : ''}>auto (Account Default)</option>
+                <option value="sim-eth"${viewState.selectedChain === 'sim-eth' ? ' selected' : ''}>sim-eth (Simulated EVM)</option>
+                <option value="sim-sol"${viewState.selectedChain === 'sim-sol' ? ' selected' : ''}>sim-sol (Simulated Solana)</option>
+                <option value="ethereum"${viewState.selectedChain === 'ethereum' ? ' selected' : ''}>ethereum</option>
+                <option value="sepolia"${viewState.selectedChain === 'sepolia' ? ' selected' : ''}>sepolia</option>
+                <option value="base"${viewState.selectedChain === 'base' ? ' selected' : ''}>base</option>
+                <option value="solana"${viewState.selectedChain === 'solana' ? ' selected' : ''}>solana</option>
+                <option value="solana-devnet"${viewState.selectedChain === 'solana-devnet' ? ' selected' : ''}>solana-devnet</option>
+                <option value="custom"${viewState.selectedChain === 'custom' ? ' selected' : ''}>custom</option>
+              </select>
+            </div>
+            <div id="wallet-rpc-wrapper" style="display:${viewState.selectedChain === 'custom' ? 'flex' : 'none'};align-items:center;gap:4px;">
+              <label for="wallet-rpc-url" class="text-muted" style="font-size:11px;">RPC:</label>
+              <input id="wallet-rpc-url" type="text" class="input input-sm mono" placeholder="https://..." value="${esc(viewState.rpcUrl || '')}" style="width:140px;" />
+            </div>
+            ${badge(`${viewState.accounts.length} ACCOUNTS`, 'neutral')}
+          </div>
         </div>
         <div class="panel-body">${body}</div>
       </section>
@@ -697,9 +743,18 @@ export async function renderView(container, ctx) {
       const to = (container.querySelector('#w-send-to')?.value || '').trim();
       const amount = String(container.querySelector('#w-send-amount')?.value || '0.1');
       const memo = (container.querySelector('#w-send-memo')?.value || '').trim();
+      const selectedSendChain = container.querySelector('#w-send-chain')?.value || 'auto';
+      const sendRpc = (container.querySelector('#w-send-rpc')?.value || '').trim();
       const acctObj = viewState.accounts.find((a) => a.name === account);
-      const chain = acctObj?.chain_type === 'sol' ? 'sim-sol' : 'sim-eth';
-      const res = await safeRpc('wallet.send', { account, to, amount, chain, memo });
+      let chain = selectedSendChain;
+      if (chain === 'auto') {
+        chain = acctObj?.chain_type === 'sol' ? 'sim-sol' : 'sim-eth';
+      }
+      const args = { account, to, amount, chain, memo };
+      if (sendRpc) {
+        args.rpc_url = sendRpc;
+      }
+      const res = await safeRpc('wallet.send', args);
       if (res && res.ok) {
         showToast(`Sent ${amount} ${chainSymbol(chain)}`, 'ok');
         viewState.approvalBanner = null;
@@ -712,6 +767,30 @@ export async function renderView(container, ctx) {
       viewState.activeTool = null;
       await loadAllWalletData();
       render();
+    });
+
+    container.querySelector('#wallet-balance-chain')?.addEventListener('change', async (e) => {
+      viewState.selectedChain = e.target.value;
+      const rpcWrapper = container.querySelector('#wallet-rpc-wrapper');
+      if (rpcWrapper) {
+        rpcWrapper.style.display = viewState.selectedChain === 'custom' ? 'flex' : 'none';
+      }
+      if (viewState.selectedChain !== 'custom') {
+        viewState.rpcUrl = '';
+        await loadAllWalletData();
+        render();
+      }
+    });
+
+    container.querySelector('#wallet-rpc-url')?.addEventListener('input', async (e) => {
+      viewState.rpcUrl = e.target.value.trim();
+    });
+
+    container.querySelector('#wallet-rpc-url')?.addEventListener('change', async () => {
+      if (viewState.selectedChain === 'custom') {
+        await loadAllWalletData();
+        render();
+      }
     });
 
     container.querySelector('#wallet-policy-agent')?.addEventListener('change', async (e) => {
